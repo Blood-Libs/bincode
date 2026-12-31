@@ -1,5 +1,9 @@
 # `bincode` — Pure Blood Bincode v2 (`standard`) & v1 (`legacy`) Binary Codec
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bincode@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Independent, clean-room implementation of the **Bincode 2.0** (and Bincode 1.x legacy) compact binary
 serialization format in pure Blood `v0.0.26`.
 
@@ -156,6 +160,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bincode` 2 using identical fixtures, identical FNV-1a 64-bit output checksums (`804602503776422419`), ABBA interleaving, and `5×` liveness gates. Full harness and all 108 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 101-bincode Benchmark Workload (Bincode v2 `standard()` + v1 `legacy()` Roundtrip)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.248 ms/call | 0.323 ms/call | **Blood 1.30× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1648 KiB | 1872 KiB | -12% |
+| **Native ELF binary** (stripped release) | 224.9 KiB | 329.6 KiB | -32% |
+| **Release build time** (cold) | 3.6s | 3.8s | 1.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.529 ms/call | 0.556 ms/call | **Blood 1.05× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 144.7 KiB / **35.3 KiB** | 47.7 KiB / 18.0 KiB | +96% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 45.1 KiB / **18.3 KiB** | 45.1 KiB / 15.7 KiB | +16% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=33 executed=33 passed=33 failed=0 skipped=0 refused=0` (1.51s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.30× faster natively** (`0.248 ms` vs `0.323 ms`) and **Blood is 1.05× faster in WASM32** (+16% `Oz` gz), with `0 unsafe`, `caps: []`, -32% native ELF, and -12% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
 
