@@ -1,0 +1,119 @@
+/// Bincode wire configuration (`Endian`, `IntEncoding`, `limit`), presets (`Config.standard()`
+/// and `Config.legacy()`), and compact flag packing for constant-folded hot paths.
+namespace bincode
+
+/// Byte order for multi-byte integers and IEEE 754 floating-point values.
+@derive(Copy, Eq, Show)
+pub enum Endian {
+    /// Least-significant byte first (default for both `standard()` and `legacy()`).
+    Little
+    /// Most-significant byte first (network byte order).
+    Big
+}
+
+/// Integer encoding strategy for `u16..u128`, `i16..i128`, lengths, and enum discriminants.
+@derive(Copy, Eq, Show)
+pub enum IntEncoding {
+    /// Bincode v2 variable-width encoding (`0..=250` 1B, `251`+`u16`, `252`+`u32`, `253`+`u64`,
+    /// `254`+`u128`; ZigZag for signed integers).
+    Varint
+    /// Bincode v1 fixed-width encoding (raw 2/4/8/16-byte integers; `u64` lengths; `u32` enum tags).
+    Fixint
+}
+
+/// Serialization and deserialization configuration matching `bincode::config::Configuration`.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub endian: Endian = .Little
+    pub int_encoding: IntEncoding = .Varint
+    pub limit: Option<u64> = .None
+}
+
+/// Default Bincode v2 configuration: little-endian, variable-width integers, no byte limit.
+@inline(always)
+pub fn Config.standard() -> Config {
+    Config { endian: .Little, int_encoding: .Varint, limit: .None }
+}
+
+/// Legacy Bincode v1 configuration: little-endian, fixed-width integers, no byte limit.
+@inline(always)
+pub fn Config.legacy() -> Config {
+    Config { endian: .Little, int_encoding: .Fixint, limit: .None }
+}
+
+/// Return a copy of `c` configured for little-endian byte order.
+@inline(always)
+pub fn Config.with_little_endian(c: Config) -> Config {
+    Config { endian: .Little, int_encoding: c.int_encoding, limit: c.limit }
+}
+
+/// Return a copy of `c` configured for big-endian byte order.
+@inline(always)
+pub fn Config.with_big_endian(c: Config) -> Config {
+    Config { endian: .Big, int_encoding: c.int_encoding, limit: c.limit }
+}
+
+/// Return a copy of `c` configured for Bincode v2 variable-width integer encoding.
+@inline(always)
+pub fn Config.with_variable_int_encoding(c: Config) -> Config {
+    Config { endian: c.endian, int_encoding: .Varint, limit: c.limit }
+}
+
+/// Return a copy of `c` configured for Bincode v1 fixed-width integer encoding.
+@inline(always)
+pub fn Config.with_fixed_int_encoding(c: Config) -> Config {
+    Config { endian: c.endian, int_encoding: .Fixint, limit: c.limit }
+}
+
+/// Return a copy of `c` with a maximum byte budget of `limit` bytes during decoding.
+@inline(always)
+pub fn Config.with_limit(c: Config, limit: u64) -> Config {
+    Config { endian: c.endian, int_encoding: c.int_encoding, limit: .Some(limit) }
+}
+
+/// Return a copy of `c` with no byte budget limit.
+@inline(always)
+pub fn Config.with_no_limit(c: Config) -> Config {
+    Config { endian: c.endian, int_encoding: c.int_encoding, limit: .None }
+}
+
+// ---------------------------------------------------------------------------
+// Internal packed config flags (constant-folded away when Config is constant)
+// ---------------------------------------------------------------------------
+
+priv const CFG_BIG_ENDIAN: u8 = 1u8
+priv const CFG_FIXINT: u8 = 2u8
+priv const CFG_HAS_LIMIT: u8 = 4u8
+
+@inline(always)
+priv fn config_flags(c: Config) -> u8 {
+    let f_e: u8 = match c.endian {
+        .Little => 0u8,
+        .Big => CFG_BIG_ENDIAN,
+    }
+    let f_i: u8 = match c.int_encoding {
+        .Varint => 0u8,
+        .Fixint => CFG_FIXINT,
+    }
+    let f_l: u8 = match c.limit {
+        .None => 0u8,
+        .Some(_) => CFG_HAS_LIMIT,
+    }
+    f_e | f_i | f_l
+}
+
+@inline(always)
+priv fn config_limit_val(c: Config) -> u64 {
+    match c.limit {
+        .None => 0u64,
+        .Some(v) => v,
+    }
+}
+
+@inline(always)
+priv fn flags_to_config(flags: u8, limit_val: u64) -> Config {
+    let endian: Endian = if (flags & CFG_BIG_ENDIAN) != 0u8 { .Big } else { .Little }
+    let int_encoding: IntEncoding = if (flags & CFG_FIXINT) != 0u8 { .Fixint } else { .Varint }
+    let limit: Option<u64> = if (flags & CFG_HAS_LIMIT) != 0u8 { .Some(limit_val) } else { .None }
+    Config { endian, int_encoding, limit }
+}

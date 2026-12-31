@@ -1,0 +1,11 @@
+/// Pure Blood implementation of the Bincode v2 & v1 legacy binary serialization format:
+/// Config (Little/Big Endian, Varint 0..=250/251..254 + ZigZag, Fixint, Byte Limits),
+/// zero-copy SliceReader Decoder, single-pass Bytes Encoder, zero-alloc SliceEncoder,
+/// SizeWriter, Encode/Decode traits, and dynamic BincodeValue + Schema codecs.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "bincode"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

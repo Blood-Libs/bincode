@@ -1,0 +1,137 @@
+/// Tests for dynamic `BincodeSchema` and `BincodeValue` encoding, decoding, depth limits,
+/// schema validation, and zero-trap resilience against malformed inputs.
+namespace bincode
+
+priv fn sample_schema() -> BincodeSchema {
+    .Struct([
+        SchemaField.new("unit", .Unit),
+        SchemaField.new("flag", .Bool),
+        SchemaField.new("small_u8", .U8),
+        SchemaField.new("small_i8", .I8),
+        SchemaField.new("id", .U64),
+        SchemaField.new("delta", .I64),
+        SchemaField.new("big", .U128),
+        SchemaField.new("ratio", .F64),
+        SchemaField.new("glyph", .Char),
+        SchemaField.new("name", .Str),
+        SchemaField.new("raw", .Bytes),
+        SchemaField.new("fixed", BincodeSchema.array(.U16, 3u64)),
+        SchemaField.new("opt", BincodeSchema.option(.I32)),
+        SchemaField.new("res", BincodeSchema.result(.Str, .U32)),
+        SchemaField.new("tags", BincodeSchema.seq(.Str)),
+        SchemaField.new("meta", BincodeSchema.map(.Str, .I64)),
+        SchemaField.new("pair", .Tuple([.U32, .Bool])),
+        SchemaField.new("state", .Enum([
+            SchemaVariant.unit("Idle"),
+            SchemaVariant.new("Running", [.U64, .Str]),
+            SchemaVariant.new("Failed", [.U32]),
+        ])),
+    ])
+}
+
+priv fn sample_value() -> BincodeValue {
+    .Struct([
+        .Unit,
+        .Bool(true),
+        .U8(0xFEu8),
+        .I8(-42i8),
+        .U64(9_876_543_210u64),
+        .I64(-123_456_789i64),
+        .U128(U128.from_halves(7u64, 99u64)),
+        BincodeValue.f64(-273.15),
+        .Char(0x1F680u32),
+        .Str("bincode-dyn-🚀"),
+        .Bytes([0u8, 1u8, 250u8, 251u8, 255u8]),
+        .Array([.U16(10u16), .U16(300u16), .U16(65535u16)]),
+        BincodeValue.some(.I32(-999i32)),
+        BincodeValue.ok(.Str("ready")),
+        .Seq([.Str("fast"), .Str("pure")]),
+        .Map([
+            ValueEntry.new(.Str("cpu"), .I64(16i64)),
+            ValueEntry.new(.Str("offset"), .I64(-500i64)),
+        ]),
+        .Tuple([.U32(70_000u32), .Bool(false)]),
+        .Enum { variant: 1u32, fields: [.U64(42u64), .Str("worker-1")] },
+    ])
+}
+
+test "dynamic_value_all_types_four_configs" {
+    let schema: BincodeSchema = sample_schema()
+    let val: BincodeValue = sample_value()
+    let cfgs: [Config; 4] = [
+        Config.standard(),
+        Config.legacy(),
+        Config.standard().with_big_endian(),
+        Config.legacy().with_big_endian(),
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let cfg: Config = cfgs[i]
+        let wire: Vec<u8> = encode_value(schema, val, cfg)?
+        let (decoded, used): (BincodeValue, u64) = decode_value(schema, wire.view_of(), cfg)?
+        assert used == wire.len()
+        assert decoded == val
+        i += 1u64
+    }
+    assert i == 4u64
+}
+
+test "dynamic_value_schema_mismatch_and_array_len" {
+    assert (try encode_value(.U32, .Bool(true), Config.standard()))
+        == .Err(BincodeError.SchemaMismatch)
+
+    assert (try encode_value(BincodeSchema.array(.U8, 3u64), .Array([.U8(1u8), .U8(2u8)]), Config.standard()))
+        == .Err(BincodeError.ArrayLengthMismatch { required: 3u64, found: 2u64 })
+
+    let enum_schema: BincodeSchema = .Enum([SchemaVariant.unit("A"), SchemaVariant.unit("B")])
+    assert (try decode_value(enum_schema, [5u8], Config.standard()))
+        == .Err(BincodeError.UnexpectedVariant { found: 5u32, min: 0u32, max: 1u32 })
+}
+
+test "dynamic_value_max_depth_protection" {
+    let s: BincodeSchema = BincodeSchema.option(BincodeSchema.option(BincodeSchema.option(.U8)))
+    let v: BincodeValue = BincodeValue.some(BincodeValue.some(BincodeValue.some(.U8(7u8))))
+
+    assert (try encode_value_with_depth(s, v, Config.standard(), 2u64))
+        == .Err(BincodeError.MaxDepthExceeded { max_depth: 2u64 })
+
+    let bytes: Vec<u8> = encode_value_with_depth(s, v, Config.standard(), 4u64)?
+    assert (try decode_value_with_depth(s, bytes.view_of(), Config.standard(), 2u64))
+        == .Err(BincodeError.MaxDepthExceeded { max_depth: 2u64 })
+}
+
+test "dynamic_value_encode_into_slice_and_exact" {
+    let s: BincodeSchema = .Tuple([.U32, .Str])
+    let v: BincodeValue = .Tuple([.U32(300u32), .Str("hi")])
+    let buf: [u8; 32] = [0u8; 32]
+    let n: u64 = encode_value_into_slice(s, v, mut buf, Config.standard())?
+    assert n == 6u64
+    let got: BincodeValue = decode_value_exact(s, buf[0u64..n], Config.standard())?
+    assert got == v
+
+    assert (try decode_value_exact(s, buf[0u64..n + 2u64], Config.standard()))
+        == .Err(BincodeError.TrailingBytes { remaining: 2u64 })
+}
+
+test "dynamic_value_malformed_never_traps" {
+    let schema: BincodeSchema = sample_schema()
+    let cfg: Config = Config.standard().with_limit(4096u64)
+    let bad_inputs: Vec<Vec<u8>> = [
+        [],
+        [2u8],
+        [255u8, 255u8, 255u8, 255u8],
+        [1u8, 0u8, 0u8, 254u8, 1u8, 2u8],
+        [1u8, 1u8, 1u8, 253u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+        [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xF5u8],
+    ]
+    let failed_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bad_inputs.len() {
+        let r = try decode_value(schema, bad_inputs[i].view_of(), cfg)
+        if r.is_err() {
+            failed_count += 1u64
+        }
+        i += 1u64
+    }
+    assert failed_count == bad_inputs.len()
+}

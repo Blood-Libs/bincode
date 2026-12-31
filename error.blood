@@ -1,0 +1,84 @@
+/// Error taxonomy for Bincode v2 (`standard`) and v1 (`legacy`) encoding and decoding.
+namespace bincode
+
+/// Integer kind reported by `BincodeError.InvalidIntegerType` and `NonZeroTypeIsZero`,
+/// matching `bincode::error::IntegerType`.
+@derive(Copy, Eq, Show)
+pub enum IntegerType {
+    U8
+    U16
+    U32
+    U64
+    U128
+    Usize
+    I8
+    I16
+    I32
+    I64
+    I128
+    Isize
+    Reserved
+}
+
+/// Map an unsigned `IntegerType` to its corresponding signed `IntegerType`.
+@inline(always)
+pub fn IntegerType.into_signed(t: IntegerType) -> IntegerType {
+    match t {
+        .U8 => .I8,
+        .U16 => .I16,
+        .U32 => .I32,
+        .U64 => .I64,
+        .U128 => .I128,
+        .Usize => .Isize,
+        other => other,
+    }
+}
+
+/// All recoverable failure modes for Bincode encoding, decoding, varint validation,
+/// byte-limit enforcement, and dynamic schema operations.
+@derive(Copy, Eq, Show)
+pub enum BincodeError {
+    /// Reader reached EOF or destination slice ran out of room before the expected bytes completed.
+    UnexpectedEnd { pub additional: u64 }
+    /// Configured decode byte limit (`Config.with_limit`) was exceeded or overflowed.
+    LimitExceeded { pub limit: u64, pub attempted: u64 }
+    /// Varint tag byte encoded an integer wider than the target type, or reserved tag `0xFF`.
+    InvalidIntegerType { pub expected: IntegerType, pub found: IntegerType }
+    /// A `NonZero*` integer decoded as zero.
+    NonZeroTypeIsZero { pub expected: IntegerType }
+    /// An `Option`, `Result`, or user enum discriminant fell outside the allowed range `[min, max]`.
+    UnexpectedVariant { pub found: u32, pub min: u32, pub max: u32 }
+    /// A `bool` byte was neither `0x00` (`false`) nor `0x01` (`true`).
+    InvalidBooleanValue { pub byte: u8 }
+    /// A `char` payload was not a valid 1..=4-byte UTF-8 Unicode scalar value (or encode received a surrogate / `> U+10FFFF`).
+    InvalidCharEncoding { pub at: u64 }
+    /// A `str` payload contained ill-formed UTF-8 bytes at byte offset `at`.
+    Utf8Error { pub at: u64 }
+    /// Fixed-length array value did not match the schema's required element count.
+    ArrayLengthMismatch { pub required: u64, pub found: u64 }
+    /// Decoded length or `usize` exceeded the target platform / allowed range.
+    OutsideUsizeRange { pub value: u64 }
+    /// `Duration` seconds + overflow seconds from `nanos / 1_000_000_000` overflowed `u64`.
+    InvalidDuration { pub secs: u64, pub nanos: u32 }
+    /// Exact decoding expected all bytes to be consumed, but `remaining` trailing bytes remained.
+    TrailingBytes { pub remaining: u64 }
+    /// Dynamic `BincodeValue` did not match the supplied `BincodeSchema`.
+    SchemaMismatch
+    /// Dynamic schema encoding/decoding exceeded the configured maximum nesting depth.
+    MaxDepthExceeded { pub max_depth: u64 }
+}
+
+/// Convert an `InvalidIntegerType` error from unsigned to signed integer kinds (matching
+/// `DecodeError::change_integer_type_to_signed` in `bincode` 2.0).
+@inline
+pub fn BincodeError.into_signed_int_err(e: BincodeError) -> BincodeError {
+    match e {
+        .InvalidIntegerType { expected, found } => {
+            .InvalidIntegerType {
+                expected: expected.into_signed(),
+                found: found.into_signed(),
+            }
+        },
+        other => other,
+    }
+}

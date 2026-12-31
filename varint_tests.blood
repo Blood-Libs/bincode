@@ -1,0 +1,263 @@
+/// Official Bincode v2 varint, ZigZag, and 128-bit integer conformance tests
+/// (porting vectors from `bincode` 2.0.1 `src/varint/{encode,decode}_{unsigned,signed}.rs`).
+namespace bincode
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "varint_u16_exact_vectors_le_and_be" {
+    let checked: u64 = 0u64
+    let v: u16 = 0u16
+    while v <= 250u16 {
+        let le: Vec<u8> = encode_to_vec(v, Config.standard())?
+        let be: Vec<u8> = encode_to_vec(v, Config.standard().with_big_endian())?
+        assert le.len() == 1u64
+        assert le[0u64] == v.to_u8()
+        assert bytes_eq(le.view_of(), be.view_of())
+        assert varint_len_u16(v) == 1u64
+        let (d_le, n_le): (u16, u64) = decode_from_slice<u16>(le.view_of(), Config.standard())?
+        assert d_le == v && n_le == 1u64
+        checked += 1u64
+        v += 1u16
+    }
+    assert checked == 251u64
+
+    let vals: [u16; 7] = [251u16, 300u16, 500u16, 700u16, 888u16, 1234u16, 65535u16]
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let x: u16 = vals[i]
+        let le: Vec<u8> = encode_to_vec(x, Config.standard())?
+        let be: Vec<u8> = encode_to_vec(x, Config.standard().with_big_endian())?
+        assert le.len() == 3u64 && be.len() == 3u64
+        assert varint_len_u16(x) == 3u64
+        assert le[0u64] == U16_BYTE && be[0u64] == U16_BYTE
+        assert le[1u64] == (x & 0xFFu16).to_u8() && le[2u64] == (x >> 8u16).to_u8()
+        assert be[1u64] == (x >> 8u16).to_u8() && be[2u64] == (x & 0xFFu16).to_u8()
+
+        let buf: [u8; 8] = [0u8; 8]
+        let slen: u64 = encode_into_slice(x, mut buf, Config.standard())?
+        assert slen == 3u64 && bytes_eq(buf[0u64..3u64], le.view_of())
+
+        let (dl, nl): (u16, u64) = decode_from_slice<u16>(le.view_of(), Config.standard())?
+        let (db, nb): (u16, u64) = decode_from_slice<u16>(be.view_of(), Config.standard().with_big_endian())?
+        assert dl == x && nl == 3u64
+        assert db == x && nb == 3u64
+        i += 1u64
+    }
+    assert i == 7u64
+}
+
+test "varint_u32_exact_vectors_le_and_be" {
+    let cases_3b: [u32; 3] = [251u32, 1234u32, 65535u32]
+    let i: u64 = 0u64
+    while i < cases_3b.len() {
+        let x: u32 = cases_3b[i]
+        let le: Vec<u8> = encode_to_vec(x, Config.standard())?
+        assert le.len() == 3u64 && le[0u64] == U16_BYTE && varint_len_u32(x) == 3u64
+        let (d, n): (u32, u64) = decode_from_slice<u32>(le.view_of(), Config.standard())?
+        assert d == x && n == 3u64
+        i += 1u64
+    }
+    assert i == 3u64
+
+    let cases_5b: [u32; 4] = [65536u32, 100_000u32, 1_000_000u32, std.u32.MAX]
+    let j: u64 = 0u64
+    while j < cases_5b.len() {
+        let x: u32 = cases_5b[j]
+        let le: Vec<u8> = encode_to_vec(x, Config.standard())?
+        let be: Vec<u8> = encode_to_vec(x, Config.standard().with_big_endian())?
+        assert le.len() == 5u64 && be.len() == 5u64 && varint_len_u32(x) == 5u64
+        assert le[0u64] == U32_BYTE && be[0u64] == U32_BYTE
+        assert std.bytes.load_u32_le(le.view_of(), 1u64) == x
+        assert std.bytes.load_u32_be(be.view_of(), 1u64) == x
+
+        let (dl, nl): (u32, u64) = decode_from_slice<u32>(le.view_of(), Config.standard())?
+        let (db, nb): (u32, u64) = decode_from_slice<u32>(be.view_of(), Config.standard().with_big_endian())?
+        assert dl == x && nl == 5u64
+        assert db == x && nb == 5u64
+        j += 1u64
+    }
+    assert j == 4u64
+}
+
+test "varint_u64_exact_vectors_le_and_be" {
+    let cases_9b: [u64; 3] = [4_294_967_296u64, 5_000_000_000u64, std.u64.MAX]
+    let i: u64 = 0u64
+    while i < cases_9b.len() {
+        let x: u64 = cases_9b[i]
+        let le: Vec<u8> = encode_to_vec(x, Config.standard())?
+        let be: Vec<u8> = encode_to_vec(x, Config.standard().with_big_endian())?
+        assert le.len() == 9u64 && be.len() == 9u64 && varint_len_u64(x) == 9u64
+        assert le[0u64] == U64_BYTE && be[0u64] == U64_BYTE
+        assert std.bytes.load_u64_le(le.view_of(), 1u64) == x
+        assert std.bytes.load_u64_be(be.view_of(), 1u64) == x
+
+        let (dl, nl): (u64, u64) = decode_from_slice<u64>(le.view_of(), Config.standard())?
+        let (db, nb): (u64, u64) = decode_from_slice<u64>(be.view_of(), Config.standard().with_big_endian())?
+        assert dl == x && nl == 9u64
+        assert db == x && nb == 9u64
+        i += 1u64
+    }
+    assert i == 3u64
+}
+
+test "varint_u128_exact_vectors_le_and_be" {
+    let small: U128 = U128.from_u64(42u64)
+    let enc_s: Vec<u8> = encode_to_vec(small, Config.standard())?
+    assert bytes_eq(enc_s.view_of(), [42u8])
+
+    let mid: U128 = U128.from_u64(5_000_000_000u64)
+    let enc_m: Vec<u8> = encode_to_vec(mid, Config.standard())?
+    assert enc_m.len() == 9u64 && enc_m[0u64] == U64_BYTE
+
+    let big: U128 = U128.from_halves(0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64)
+    let le: Vec<u8> = encode_to_vec(big, Config.standard())?
+    let be: Vec<u8> = encode_to_vec(big, Config.standard().with_big_endian())?
+    assert le.len() == 17u64 && be.len() == 17u64 && varint_len_u128(big) == 17u64
+    assert le[0u64] == U128_BYTE && be[0u64] == U128_BYTE
+    assert std.bytes.load_u64_le(le.view_of(), 1u64) == big.lo
+    assert std.bytes.load_u64_le(le.view_of(), 9u64) == big.hi
+    assert std.bytes.load_u64_be(be.view_of(), 1u64) == big.hi
+    assert std.bytes.load_u64_be(be.view_of(), 9u64) == big.lo
+
+    let (dl, nl): (U128, u64) = decode_from_slice<U128>(le.view_of(), Config.standard())?
+    let (db, nb): (U128, u64) = decode_from_slice<U128>(be.view_of(), Config.standard().with_big_endian())?
+    assert dl == big && nl == 17u64
+    assert db == big && nb == 17u64
+
+    let max_le: Vec<u8> = encode_to_vec(U128.MAX, Config.standard())?
+    assert max_le.len() == 17u64 && max_le[0u64] == U128_BYTE
+    let (dm, _): (U128, u64) = decode_from_slice<U128>(max_le.view_of(), Config.standard())?
+    assert dm == U128.MAX
+}
+
+test "varint_signed_zigzag_exact_vectors" {
+    assert zigzag_encode_i64(0i64) == 0u64
+    assert zigzag_encode_i64(-1i64) == 1u64
+    assert zigzag_encode_i64(1i64) == 2u64
+    assert zigzag_encode_i64(-2i64) == 3u64
+    assert zigzag_encode_i64(2i64) == 4u64
+    assert zigzag_encode_i64(-125i64) == 249u64
+    assert zigzag_encode_i64(125i64) == 250u64
+    assert zigzag_encode_i64(-126i64) == 251u64
+    assert zigzag_encode_i64(std.i64.MIN) == std.u64.MAX
+    assert zigzag_encode_i64(std.i64.MAX) == std.u64.MAX - 1u64
+    assert zigzag_decode_i64(std.u64.MAX) == std.i64.MIN
+    assert zigzag_decode_i64(std.u64.MAX - 1u64) == std.i64.MAX
+
+    let e_i16_256: Vec<u8> = encode_to_vec(256i16, Config.standard())?
+    assert bytes_eq(e_i16_256.view_of(), [251u8, 0u8, 2u8])
+    let e_i16_256_be: Vec<u8> = encode_to_vec(256i16, Config.standard().with_big_endian())?
+    assert bytes_eq(e_i16_256_be.view_of(), [251u8, 2u8, 0u8])
+
+    let e_i16_max: Vec<u8> = encode_to_vec(std.i16.MAX, Config.standard())?
+    assert bytes_eq(e_i16_max.view_of(), [251u8, 254u8, 255u8])
+    let e_i16_min: Vec<u8> = encode_to_vec(std.i16.MIN, Config.standard())?
+    assert bytes_eq(e_i16_min.view_of(), [251u8, 255u8, 255u8])
+
+    let e_i32_40k: Vec<u8> = encode_to_vec(40_000i32, Config.standard())?
+    assert bytes_eq(e_i32_40k.view_of(), [252u8, 128u8, 56u8, 1u8, 0u8])
+    let e_i32_40k_be: Vec<u8> = encode_to_vec(40_000i32, Config.standard().with_big_endian())?
+    assert bytes_eq(e_i32_40k_be.view_of(), [252u8, 0u8, 1u8, 56u8, 128u8])
+
+    let e_i64_3b: Vec<u8> = encode_to_vec(3_000_000_000i64, Config.standard())?
+    assert bytes_eq(e_i64_3b.view_of(), [253u8, 0u8, 188u8, 160u8, 101u8, 1u8, 0u8, 0u8, 0u8])
+    let e_i64_3b_be: Vec<u8> = encode_to_vec(3_000_000_000i64, Config.standard().with_big_endian())?
+    assert bytes_eq(e_i64_3b_be.view_of(), [253u8, 0u8, 0u8, 0u8, 1u8, 101u8, 160u8, 188u8, 0u8])
+
+    let e_i128_max_le: Vec<u8> = encode_to_vec(I128.MAX, Config.standard())?
+    assert e_i128_max_le.len() == 17u64
+    assert e_i128_max_le[0u64] == 254u8 && e_i128_max_le[1u64] == 254u8 && e_i128_max_le[16u64] == 255u8
+    let (dec_i128_max, _): (I128, u64) = decode_from_slice<I128>(e_i128_max_le.view_of(), Config.standard())?
+    assert dec_i128_max == I128.MAX
+
+    let e_i128_min_le: Vec<u8> = encode_to_vec(I128.MIN, Config.standard())?
+    assert e_i128_min_le.len() == 17u64 && e_i128_min_le[0u64] == 254u8 && e_i128_min_le[1u64] == 255u8
+    let (dec_i128_min, _): (I128, u64) = decode_from_slice<I128>(e_i128_min_le.view_of(), Config.standard())?
+    assert dec_i128_min == I128.MIN
+
+    let e_i128_neg1: Vec<u8> = encode_to_vec(I128.NEG_ONE, Config.standard())?
+    assert bytes_eq(e_i128_neg1.view_of(), [1u8])
+    let (dec_neg1, _): (I128, u64) = decode_from_slice<I128>(e_i128_neg1.view_of(), Config.standard())?
+    assert dec_neg1 == I128.NEG_ONE
+}
+
+test "varint_non_canonical_accepted" {
+    let (v16, n16): (u16, u64) = decode_from_slice<u16>([251u8, 5u8, 0u8], Config.standard())?
+    assert v16 == 5u16 && n16 == 3u64
+
+    let (v32, n32): (u32, u64) = decode_from_slice<u32>([252u8, 1u8, 0u8, 0u8, 0u8], Config.standard())?
+    assert v32 == 1u32 && n32 == 5u64
+
+    let (v64, n64): (u64, u64) = decode_from_slice<u64>([253u8, 42u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], Config.standard())?
+    assert v64 == 42u64 && n64 == 9u64
+}
+
+test "varint_invalid_tags_and_signed_error_mapping" {
+    assert (try decode_from_slice<u16>([252u8, 0u8, 0u8, 0u8, 0u8], Config.standard()))
+        == .Err(BincodeError.InvalidIntegerType { expected: .U16, found: .U32 })
+
+    assert (try decode_from_slice<u32>([253u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], Config.standard()))
+        == .Err(BincodeError.InvalidIntegerType { expected: .U32, found: .U64 })
+
+    assert (try decode_from_slice<u64>([254u8, 0u8], Config.standard()))
+        == .Err(BincodeError.InvalidIntegerType { expected: .U64, found: .U128 })
+
+    assert (try decode_from_slice<U128>([255u8], Config.standard()))
+        == .Err(BincodeError.InvalidIntegerType { expected: .U128, found: .Reserved })
+
+    assert (try decode_from_slice<i16>([252u8, 0u8, 0u8, 0u8, 0u8], Config.standard()))
+        == .Err(BincodeError.InvalidIntegerType { expected: .I16, found: .I32 })
+
+    assert (try decode_from_slice<i64>([255u8], Config.standard()))
+        == .Err(BincodeError.InvalidIntegerType { expected: .I64, found: .Reserved })
+}
+
+test "varint_truncated_inputs_return_unexpected_end" {
+    let empty: [u8; 0] = []
+    assert (try decode_from_slice<u64>(empty, Config.standard()))
+        == .Err(BincodeError.UnexpectedEnd { additional: 1u64 })
+
+    assert (try decode_from_slice<u16>([251u8, 1u8], Config.standard()))
+        == .Err(BincodeError.UnexpectedEnd { additional: 1u64 })
+
+    assert (try decode_from_slice<u32>([252u8, 1u8, 2u8], Config.standard()))
+        == .Err(BincodeError.UnexpectedEnd { additional: 2u64 })
+
+    assert (try decode_from_slice<u64>([253u8, 1u8, 2u8, 3u8, 4u8], Config.standard()))
+        == .Err(BincodeError.UnexpectedEnd { additional: 4u64 })
+
+    assert (try decode_from_slice<U128>([254u8, 1u8, 2u8], Config.standard()))
+        == .Err(BincodeError.UnexpectedEnd { additional: 14u64 })
+}
+
+test "int128_ops_ordering_and_show" {
+    assert U128.ZERO < U128.ONE
+    assert U128.ONE < U128.MAX
+    assert I128.MIN < I128.NEG_ONE
+    assert I128.NEG_ONE < I128.ZERO
+    assert I128.ZERO < I128.ONE
+    assert I128.ONE < I128.MAX
+
+    let a: U128 = U128.from_halves(1u64, 0xFFFF_FFFF_FFFF_FFFFu64)
+    let b: U128 = U128.wrapping_add(a, U128.ONE)
+    assert b.hi == 2u64 && b.lo == 0u64
+    assert U128.wrapping_sub(b, U128.ONE) == a
+
+    assert U128.from_le_bytes(a.to_le_bytes()) == a
+    assert U128.from_be_bytes(a.to_be_bytes()) == a
+    assert I128.from_le_bytes(I128.MIN.to_le_bytes()) == I128.MIN
+    assert I128.from_be_bytes(I128.MAX.to_be_bytes()) == I128.MAX
+
+    assert std.text.show(U128.from_u64(123456789u64)) == "123456789"
+    assert std.text.show(I128.from_i64(-987654321i64)) == "-987654321"
+    assert std.text.show(U128.MAX) == "340282366920938463463374607431768211455"
+    assert std.text.show(I128.MIN) == "-170141183460469231731687303715884105728"
+}

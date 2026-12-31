@@ -1,0 +1,244 @@
+/// Property-based and fuzz tests using `std.Tape` verifying wire roundtrips,
+/// `SizeWriter` / `SliceEncoder` / `Encoder` equivalence, and zero-trap fuzzing.
+namespace bincode
+
+priv fn bytes_match(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let mode: u64 = t.pick(5u64)
+    if mode == 0u64 {
+        t.pick(256u64)
+    } else if mode == 1u64 {
+        t.pick(65536u64)
+    } else if mode == 2u64 {
+        t.pick(0x1_0000_0000u64)
+    } else {
+        let hi: u64 = t.pick(0x1_0000_0000u64)
+        let lo: u64 = t.pick(0x1_0000_0000u64)
+        (hi << 32u64) | lo
+    }
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_varint_roundtrip_all_widths" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 0u64
+    for _ in 0u64..16u64 {
+        let u16_v: u16 = t.pick(65536u64).to_u16()
+        let u32_v: u32 = t.pick(0x1_0000_0000u64).to_u32()
+        let u64_v: u64 = draw_u64(mut t)
+        let u128_v: U128 = U128.from_halves(if t.pick(2u64) == 0u64 { 0u64 } else { draw_u64(mut t) }, draw_u64(mut t))
+        let i16_v: i16 = t.pick(65536u64).to_i16()
+        let i32_v: i32 = t.pick(0x1_0000_0000u64).to_i32()
+        let i64_v: i64 = draw_u64(mut t).to_i64()
+        let i128_v: I128 = I128.from_halves(if t.pick(2u64) == 0u64 { 0u64 } else { draw_u64(mut t) }, draw_u64(mut t))
+
+        let cfg: Config = if t.pick(2u64) == 0u64 { Config.standard() } else { Config.standard().with_big_endian() }
+
+        let e16: Vec<u8> = encode_to_vec(u16_v, cfg)?
+        assert e16.len() == varint_len_u16(u16_v)
+        let (d16, n16): (u16, u64) = decode_from_slice<u16>(e16.view_of(), cfg)?
+        assert d16 == u16_v && n16 == e16.len()
+
+        let e32: Vec<u8> = encode_to_vec(u32_v, cfg)?
+        assert e32.len() == varint_len_u32(u32_v)
+        let (d32, n32): (u32, u64) = decode_from_slice<u32>(e32.view_of(), cfg)?
+        assert d32 == u32_v && n32 == e32.len()
+
+        let e64: Vec<u8> = encode_to_vec(u64_v, cfg)?
+        assert e64.len() == varint_len_u64(u64_v)
+        let (d64, n64): (u64, u64) = decode_from_slice<u64>(e64.view_of(), cfg)?
+        assert d64 == u64_v && n64 == e64.len()
+
+        let e128: Vec<u8> = encode_to_vec(u128_v, cfg)?
+        assert e128.len() == varint_len_u128(u128_v)
+        let (d128, n128): (U128, u64) = decode_from_slice<U128>(e128.view_of(), cfg)?
+        assert d128 == u128_v && n128 == e128.len()
+
+        let si16: Vec<u8> = encode_to_vec(i16_v, cfg)?
+        assert si16.len() == varint_len_i16(i16_v)
+        let (di16, _): (i16, u64) = decode_from_slice<i16>(si16.view_of(), cfg)?
+        assert di16 == i16_v
+
+        let si32: Vec<u8> = encode_to_vec(i32_v, cfg)?
+        assert si32.len() == varint_len_i32(i32_v)
+        let (di32, _): (i32, u64) = decode_from_slice<i32>(si32.view_of(), cfg)?
+        assert di32 == i32_v
+
+        let si64: Vec<u8> = encode_to_vec(i64_v, cfg)?
+        assert si64.len() == varint_len_i64(i64_v)
+        let (di64, _): (i64, u64) = decode_from_slice<i64>(si64.view_of(), cfg)?
+        assert di64 == i64_v
+
+        let si128: Vec<u8> = encode_to_vec(i128_v, cfg)?
+        assert si128.len() == varint_len_i128(i128_v)
+        let (di128, _): (I128, u64) = decode_from_slice<I128>(si128.view_of(), cfg)?
+        assert di128 == i128_v
+        count += 1u64
+    }
+    assert count == 16u64
+}
+
+test "prop_struct_roundtrip_four_configs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 0u64
+    for _ in 0u64..16u64 {
+        let cfg: Config = match t.pick(4u64) {
+            0u64 => Config.standard(),
+            1u64 => Config.legacy(),
+            2u64 => Config.standard().with_big_endian(),
+            _ => Config.legacy().with_big_endian(),
+        }
+        let a: u64 = draw_u64(mut t)
+        let b: i64 = draw_u64(mut t).to_i64()
+        let c: bool = t.pick(2u64) == 1u64
+        let d_bits: u64 = draw_u64(mut t)
+        let f_val: f64 = std.f64.from_bits(d_bits)
+        let raw: Vec<u8> = draw_bytes(mut t, 24u64)
+
+        let enc: Encoder = Encoder.new(cfg)
+        enc.write_u64(a)
+        enc.write_i64(b)
+        enc.write_bool(c)
+        enc.write_f64(f_val)
+        enc.write_bytes(raw.view_of())
+
+        let sbuf: [u8; 128] = [0u8; 128]
+        let sn: u64 = encode_into_slice_with(mut sbuf, cfg) { mut se, mut dst =>
+            se.write_u64(mut dst, a)?
+            se.write_i64(mut dst, b)?
+            se.write_bool(mut dst, c)?
+            se.write_f64(mut dst, f_val)?
+            se.write_bytes(mut dst, raw.view_of())?
+        }
+        assert sn == enc.len()
+        assert bytes_match(sbuf[0u64..sn], enc.as_bytes())
+
+        let sw: SizeWriter = SizeWriter.new(cfg)
+        sw.add_u64(a)
+        sw.add_i64(b)
+        sw.add_bool()
+        sw.add_f64()
+        sw.add_bytes_len(raw.len())
+        assert sw.total() == sn
+
+        let dec: Decoder = Decoder.new(enc.as_bytes(), cfg)
+        assert dec.read_u64()? == a
+        assert dec.read_i64()? == b
+        assert dec.read_bool()? == c
+        assert dec.read_f64()?.to_bits() == d_bits
+        assert bytes_match(dec.read_bytes()?, raw.view_of())
+        dec.finish()?
+        count += 1u64
+    }
+    assert count == 16u64
+}
+
+test "prop_char_utf8_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 0u64
+    for _ in 0u64..32u64 {
+        let raw_cp: u32 = t.pick(0x11_0000u64).to_u32()
+        let cp: u32 = if raw_cp >= 0xD800u32 && raw_cp <= 0xDFFFu32 {
+            raw_cp + 0x0800u32
+        } else {
+            raw_cp
+        }
+        let enc: Encoder = Encoder.standard()
+        enc.write_char(cp)?
+        let buf: [u8; 4] = [0u8; 4]
+        let se: SliceEncoder = SliceEncoder.standard()
+        se.write_char(mut buf, cp)?
+        assert bytes_match(buf[0u64..se.bytes_written()], enc.as_bytes())
+
+        let sw: SizeWriter = SizeWriter.standard()
+        sw.add_char(cp)?
+        assert sw.total() == se.bytes_written()
+
+        let d: Decoder = Decoder.standard(enc.as_bytes())
+        assert d.read_char()? == cp
+        d.finish()?
+        count += 1u64
+    }
+    assert count == 32u64
+}
+
+test "prop_fuzz_decoder_never_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let trials: u64 = 0u64
+    for _ in 0u64..24u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 48u64)
+        let cfg: Config = match t.pick(4u64) {
+            0u64 => Config.standard().with_limit(256u64),
+            1u64 => Config.legacy().with_limit(256u64),
+            2u64 => Config.standard().with_big_endian().with_limit(256u64),
+            _ => Config.legacy().with_big_endian().with_limit(256u64),
+        }
+        let slice: [u8] = raw.view_of()
+        let r0 = try decode_from_slice<u64>(slice, cfg)
+        let r1 = try decode_from_slice<i64>(slice, cfg)
+        let r2 = try decode_from_slice<U128>(slice, cfg)
+        let r3 = try decode_from_slice<I128>(slice, cfg)
+        let r4 = try decode_from_slice<bool>(slice, cfg)
+        let r5 = try decode_from_slice<str>(slice, cfg)
+        let r6 = try decode_from_slice<Vec<i32>>(slice, cfg)
+        let r7 = try decode_from_slice<BincodeDuration>(slice, cfg)
+        let d0: Decoder = Decoder.new(slice, cfg)
+        let r8 = try d0.read_char()
+        let d1: Decoder = Decoder.new(slice, cfg)
+        let r9 = try d1.read_bytes()
+        assert (r0.is_ok() || r0.is_err())
+            && (r1.is_ok() || r1.is_err())
+            && (r2.is_ok() || r2.is_err())
+            && (r3.is_ok() || r3.is_err())
+            && (r4.is_ok() || r4.is_err())
+            && (r5.is_ok() || r5.is_err())
+            && (r6.is_ok() || r6.is_err())
+            && (r7.is_ok() || r7.is_err())
+            && (r8.is_ok() || r8.is_err())
+            && (r9.is_ok() || r9.is_err())
+        trials += 1u64
+    }
+    assert trials == 24u64
+}
+
+test "prop_fuzz_dynamic_schema_never_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let schema: BincodeSchema = .Struct([
+        SchemaField.new("a", .U32),
+        SchemaField.new("b", BincodeSchema.option(.Str)),
+        SchemaField.new("c", BincodeSchema.seq(.I16)),
+        SchemaField.new("d", .Enum([SchemaVariant.unit("Zero"), SchemaVariant.new("One", [.Char])])),
+    ])
+    let trials: u64 = 0u64
+    for _ in 0u64..24u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 48u64)
+        let cfg: Config = if t.pick(2u64) == 0u64 {
+            Config.standard().with_limit(256u64)
+        } else {
+            Config.legacy().with_limit(256u64)
+        }
+        let r = try decode_value(schema, raw.view_of(), cfg)
+        assert r.is_ok() || r.is_err()
+        trials += 1u64
+    }
+    assert trials == 24u64
+}

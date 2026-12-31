@@ -1,0 +1,634 @@
+/// Typed `Encode`, zero-alloc `EncodeSlice`, and `Decode` traits with standard library
+/// implementations and top-level Bincode APIs (`encode_to_vec`, `encode_into_slice`,
+/// `encode_to_slice`, `decode_from_slice`, `decode_from_slice_exact`, `measure_size`).
+namespace bincode
+
+/// Types that can encode themselves into a Bincode [[Encoder]].
+pub trait Encode {
+    fn encode(v: Self, mut enc: Encoder) fails { BincodeError }
+}
+
+/// Types that can encode themselves with zero heap allocations directly into a `mut [u8]`
+/// via [[SliceEncoder]].
+pub trait EncodeSlice {
+    fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError }
+}
+
+/// Types that can decode an owned value from a Bincode [[Decoder]].
+/// Returns `(decoded_value, next_state)` so `Decoder` stays zero-copy and `@derive(Copy)`
+/// while preserving `pos` and `Config.with_limit` accounting across nested types.
+pub trait Decode {
+    fn decode(de: Decoder) -> (Self, DecodeState) from {} fails { BincodeError }
+}
+
+/// Decode any `T: Decode` from `d`, advancing `d`'s position and byte-limit counter in place.
+@inline(always)
+pub fn Decoder.decode_value<T: Decode>(mut d: Decoder) -> T from {} fails { BincodeError } {
+    let (val, st): (T, DecodeState) = Decode.decode(d)?
+    d.apply_state(st)
+    val
+}
+
+// ---------------------------------------------------------------------------
+// Standard primitive & container implementations
+// ---------------------------------------------------------------------------
+
+impl Encode for () {
+    @inline(always) fn encode(_v: Self, mut _enc: Encoder) fails { BincodeError } {}
+}
+impl EncodeSlice for () {
+    @inline(always) fn encode_slice(_v: Self, mut _enc: SliceEncoder, mut _dst: [u8]) fails { BincodeError } {}
+}
+impl Decode for () {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } { ((), de.state()) }
+}
+
+impl Encode for bool {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_bool(v) }
+}
+impl EncodeSlice for bool {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_bool(mut dst, v)?
+    }
+}
+impl Decode for bool {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: bool = d.read_bool()?
+        (v, d.state())
+    }
+}
+
+impl Encode for u8 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_u8(v) }
+}
+impl EncodeSlice for u8 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_u8(mut dst, v)?
+    }
+}
+impl Decode for u8 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: u8 = d.read_u8()?
+        (v, d.state())
+    }
+}
+
+impl Encode for i8 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_i8(v) }
+}
+impl EncodeSlice for i8 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_i8(mut dst, v)?
+    }
+}
+impl Decode for i8 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: i8 = d.read_i8()?
+        (v, d.state())
+    }
+}
+
+impl Encode for u16 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_u16(v) }
+}
+impl EncodeSlice for u16 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_u16(mut dst, v)?
+    }
+}
+impl Decode for u16 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: u16 = d.read_u16()?
+        (v, d.state())
+    }
+}
+
+impl Encode for i16 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_i16(v) }
+}
+impl EncodeSlice for i16 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_i16(mut dst, v)?
+    }
+}
+impl Decode for i16 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: i16 = d.read_i16()?
+        (v, d.state())
+    }
+}
+
+impl Encode for u32 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_u32(v) }
+}
+impl EncodeSlice for u32 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_u32(mut dst, v)?
+    }
+}
+impl Decode for u32 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: u32 = d.read_u32()?
+        (v, d.state())
+    }
+}
+
+impl Encode for i32 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_i32(v) }
+}
+impl EncodeSlice for i32 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_i32(mut dst, v)?
+    }
+}
+impl Decode for i32 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: i32 = d.read_i32()?
+        (v, d.state())
+    }
+}
+
+impl Encode for u64 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_u64(v) }
+}
+impl EncodeSlice for u64 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_u64(mut dst, v)?
+    }
+}
+impl Decode for u64 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: u64 = d.read_u64()?
+        (v, d.state())
+    }
+}
+
+impl Encode for i64 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_i64(v) }
+}
+impl EncodeSlice for i64 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_i64(mut dst, v)?
+    }
+}
+impl Decode for i64 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: i64 = d.read_i64()?
+        (v, d.state())
+    }
+}
+
+impl Encode for U128 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_u128(v) }
+}
+impl EncodeSlice for U128 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_u128(mut dst, v)?
+    }
+}
+impl Decode for U128 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: U128 = d.read_u128()?
+        (v, d.state())
+    }
+}
+
+impl Encode for I128 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_i128(v) }
+}
+impl EncodeSlice for I128 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_i128(mut dst, v)?
+    }
+}
+impl Decode for I128 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: I128 = d.read_i128()?
+        (v, d.state())
+    }
+}
+
+impl Encode for f32 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_f32(v) }
+}
+impl EncodeSlice for f32 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_f32(mut dst, v)?
+    }
+}
+impl Decode for f32 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: f32 = d.read_f32()?
+        (v, d.state())
+    }
+}
+
+impl Encode for f64 {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_f64(v) }
+}
+impl EncodeSlice for f64 {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_f64(mut dst, v)?
+    }
+}
+impl Decode for f64 {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: f64 = d.read_f64()?
+        (v, d.state())
+    }
+}
+
+impl Encode for str {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } { enc.write_str(v) }
+}
+impl EncodeSlice for str {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_str(mut dst, v)?
+    }
+}
+impl Decode for str {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: str = d.read_str()?
+        (move v, d.state())
+    }
+}
+
+impl Encode for BincodeDuration {
+    @inline(always) fn encode(v: Self, mut enc: Encoder) fails { BincodeError } {
+        enc.write_duration(v.secs, v.nanos)
+    }
+}
+impl EncodeSlice for BincodeDuration {
+    @inline(always) fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_duration(mut dst, v.secs, v.nanos)?
+    }
+}
+impl Decode for BincodeDuration {
+    @inline(always) fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let v: BincodeDuration = d.read_duration()?
+        (v, d.state())
+    }
+}
+
+impl<T: Encode> Encode for Option<T> {
+    @inline
+    fn encode(v: Self, mut enc: Encoder) fails { BincodeError } {
+        match v {
+            .None => enc.write_option_none(),
+            .Some(inner) => {
+                enc.write_option_some()
+                Encode.encode(inner, mut enc)?
+            },
+        }
+    }
+}
+impl<T: EncodeSlice> EncodeSlice for Option<T> {
+    @inline
+    fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        match v {
+            .None => enc.write_option_none(mut dst)?,
+            .Some(inner) => {
+                enc.write_option_some(mut dst)?
+                EncodeSlice.encode_slice(inner, mut enc, mut dst)?
+            },
+        }
+    }
+}
+impl<T: Decode> Decode for Option<T> {
+    @inline
+    fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        if d.read_option_tag()? {
+            let v: T = d.decode_value<T>()?
+            (.Some(move v), d.state())
+        } else {
+            (.None, d.state())
+        }
+    }
+}
+
+impl<T: Encode, E: Encode> Encode for Result<T, E> {
+    @inline
+    fn encode(v: Self, mut enc: Encoder) fails { BincodeError } {
+        match v {
+            .Ok(ok_v) => {
+                enc.write_result_ok()
+                Encode.encode(ok_v, mut enc)?
+            },
+            .Err(err_v) => {
+                enc.write_result_err()
+                Encode.encode(err_v, mut enc)?
+            },
+        }
+    }
+}
+impl<T: EncodeSlice, E: EncodeSlice> EncodeSlice for Result<T, E> {
+    @inline
+    fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        match v {
+            .Ok(ok_v) => {
+                enc.write_result_ok(mut dst)?
+                EncodeSlice.encode_slice(ok_v, mut enc, mut dst)?
+            },
+            .Err(err_v) => {
+                enc.write_result_err(mut dst)?
+                EncodeSlice.encode_slice(err_v, mut enc, mut dst)?
+            },
+        }
+    }
+}
+impl<T: Decode, E: Decode> Decode for Result<T, E> {
+    @inline
+    fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        if d.read_result_tag()? {
+            let v: T = d.decode_value<T>()?
+            (.Ok(move v), d.state())
+        } else {
+            let e: E = d.decode_value<E>()?
+            (.Err(move e), d.state())
+        }
+    }
+}
+
+impl<T: Encode> Encode for Vec<T> {
+    @inline
+    fn encode(v: Self, mut enc: Encoder) fails { BincodeError } {
+        enc.write_seq_len(v.len())
+        let i: u64 = 0u64
+        let n: u64 = v.len()
+        while i < n {
+            Encode.encode(v[i], mut enc)?
+            i += 1u64
+        }
+    }
+}
+impl<T: EncodeSlice> EncodeSlice for Vec<T> {
+    @inline
+    fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        enc.write_seq_len(mut dst, v.len())?
+        let i: u64 = 0u64
+        let n: u64 = v.len()
+        while i < n {
+            EncodeSlice.encode_slice(v[i], mut enc, mut dst)?
+            i += 1u64
+        }
+    }
+}
+impl<T: Decode> Decode for Vec<T> {
+    @inline
+    fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let len: u64 = d.read_seq_len()?
+        d.claim_container(len, 1u64)?
+        let rem: u64 = d.remaining()
+        let cap: u64 = if len <= rem { len } else if rem == 0u64 && len <= 256u64 { len } else { rem }
+        let out: Vec<T> = Vec.with_capacity<T>(cap)
+        let zst_count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < len {
+            d.unclaim_bytes(1u64)
+            let before: u64 = d.pos()
+            let item: T = d.decode_value<T>()?
+            if d.pos() == before {
+                zst_count += 1u64
+                if zst_count > 1_048_576u64 {
+                    fail BincodeError.LimitExceeded { limit: 1_048_576u64, attempted: zst_count }
+                }
+            }
+            out.push(move item)
+            i += 1u64
+        }
+        (move out, d.state())
+    }
+}
+
+impl<K: Encode + Eq + Hash, V: Encode> Encode for Map<K, V> {
+    fn encode(v: Self, mut enc: Encoder) fails { BincodeError } {
+        enc.write_map_len(v.len())
+        let ks: [K] = v.keys_view()
+        let i: u64 = 0u64
+        let n: u64 = ks.len()
+        while i < n {
+            let k: K = ks[i]
+            Encode.encode(k, mut enc)?
+            if v.get_view(k) is .Some(val) {
+                Encode.encode(val, mut enc)?
+            }
+            i += 1u64
+        }
+    }
+}
+impl<K: Decode + Eq + Hash, V: Decode> Decode for Map<K, V> {
+    fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let len: u64 = d.read_map_len()?
+        d.claim_container(len, 2u64)?
+        let out: Map<K, V> = Map.new<K, V>()
+        let i: u64 = 0u64
+        while i < len {
+            d.unclaim_bytes(2u64)
+            let k: K = d.decode_value<K>()?
+            let val: V = d.decode_value<V>()?
+            out.insert(move k, move val)
+            i += 1u64
+        }
+        (move out, d.state())
+    }
+}
+
+impl<A: Encode, B: Encode> Encode for (A, B) {
+    @inline fn encode(v: Self, mut enc: Encoder) fails { BincodeError } {
+        Encode.encode(v.0, mut enc)?
+        Encode.encode(v.1, mut enc)?
+    }
+}
+impl<A: EncodeSlice, B: EncodeSlice> EncodeSlice for (A, B) {
+    @inline fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        EncodeSlice.encode_slice(v.0, mut enc, mut dst)?
+        EncodeSlice.encode_slice(v.1, mut enc, mut dst)?
+    }
+}
+impl<A: Decode, B: Decode> Decode for (A, B) {
+    @inline fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let a: A = d.decode_value<A>()?
+        let b: B = d.decode_value<B>()?
+        ((move a, move b), d.state())
+    }
+}
+
+impl<A: Encode, B: Encode, C: Encode> Encode for (A, B, C) {
+    @inline fn encode(v: Self, mut enc: Encoder) fails { BincodeError } {
+        Encode.encode(v.0, mut enc)?
+        Encode.encode(v.1, mut enc)?
+        Encode.encode(v.2, mut enc)?
+    }
+}
+impl<A: EncodeSlice, B: EncodeSlice, C: EncodeSlice> EncodeSlice for (A, B, C) {
+    @inline fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        EncodeSlice.encode_slice(v.0, mut enc, mut dst)?
+        EncodeSlice.encode_slice(v.1, mut enc, mut dst)?
+        EncodeSlice.encode_slice(v.2, mut enc, mut dst)?
+    }
+}
+impl<A: Decode, B: Decode, C: Decode> Decode for (A, B, C) {
+    @inline fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let a: A = d.decode_value<A>()?
+        let b: B = d.decode_value<B>()?
+        let c: C = d.decode_value<C>()?
+        ((move a, move b, move c), d.state())
+    }
+}
+
+impl<A: Encode, B: Encode, C: Encode, D: Encode> Encode for (A, B, C, D) {
+    @inline fn encode(v: Self, mut enc: Encoder) fails { BincodeError } {
+        Encode.encode(v.0, mut enc)?
+        Encode.encode(v.1, mut enc)?
+        Encode.encode(v.2, mut enc)?
+        Encode.encode(v.3, mut enc)?
+    }
+}
+impl<A: EncodeSlice, B: EncodeSlice, C: EncodeSlice, D: EncodeSlice> EncodeSlice for (A, B, C, D) {
+    @inline fn encode_slice(v: Self, mut enc: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+        EncodeSlice.encode_slice(v.0, mut enc, mut dst)?
+        EncodeSlice.encode_slice(v.1, mut enc, mut dst)?
+        EncodeSlice.encode_slice(v.2, mut enc, mut dst)?
+        EncodeSlice.encode_slice(v.3, mut enc, mut dst)?
+    }
+}
+impl<A: Decode, B: Decode, C: Decode, D: Decode> Decode for (A, B, C, D) {
+    @inline fn decode(de: Decoder) -> (Self, DecodeState) fails { BincodeError } {
+        let d: Decoder = de
+        let a: A = d.decode_value<A>()?
+        let b: B = d.decode_value<B>()?
+        let c: C = d.decode_value<C>()?
+        let d_val: D = d.decode_value<D>()?
+        ((move a, move b, move c, move d_val), d.state())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level Bincode APIs (`bincode::encode_to_vec`, `encode_into_slice`, `decode_from_slice`)
+// ---------------------------------------------------------------------------
+
+/// Single-pass encode of `val` into an owned `Vec<u8>` with `cfg`.
+@inline(always)
+pub fn encode_to_vec<T: Encode>(val: T, cfg: Config) -> Vec<u8> fails { BincodeError } {
+    let enc: Encoder = Encoder.with_capacity(cfg, 256u64)
+    Encode.encode(val, mut enc)?
+    enc.into_vec()
+}
+
+/// Single-pass encode of `val` into an owned `Vec<u8>` with an explicit initial capacity hint.
+@inline(always)
+pub fn encode_to_vec_with_capacity<T: Encode>(val: T, cfg: Config, cap: u64) -> Vec<u8> fails { BincodeError } {
+    let enc: Encoder = Encoder.with_capacity(cfg, cap)
+    Encode.encode(val, mut enc)?
+    enc.into_vec()
+}
+
+/// Encode `val` into a reusable `Encoder` (clears existing bytes while keeping allocation).
+@inline(always)
+pub fn encode_into_encoder<T: Encode>(val: T, mut enc: Encoder) fails { BincodeError } {
+    enc.clear()
+    Encode.encode(val, mut enc)?
+}
+
+/// True zero-allocation encode of `val: T` (`T: EncodeSlice`) directly into `mut dst: [u8]`.
+/// Returns the exact number of bytes written.
+@inline(always)
+pub fn encode_into_slice<T: EncodeSlice>(val: T, mut dst: [u8], cfg: Config) -> u64 fails { BincodeError } {
+    let enc: SliceEncoder = SliceEncoder.new(cfg)
+    EncodeSlice.encode_slice(val, mut enc, mut dst)?
+    enc.bytes_written()
+}
+
+/// Zero-allocation closure helper for encoding directly into `mut dst: [u8]`.
+@inline(always)
+pub fn encode_into_slice_with(
+    mut dst: [u8],
+    cfg: Config,
+    f: (mut SliceEncoder, mut [u8]) -> () fails E,
+) -> u64 fails E {
+    let enc: SliceEncoder = SliceEncoder.new(cfg)
+    f(mut enc, mut dst)?
+    enc.bytes_written()
+}
+
+/// Convenience slice encoder for any `T: Encode` (uses `Encoder` and copies via SIMD `copy_bytes`).
+@inline
+pub fn encode_to_slice<T: Encode>(val: T, mut dst: [u8], cfg: Config) -> u64 fails { BincodeError } {
+    let enc: Encoder = Encoder.with_capacity(cfg, dst.len())
+    Encode.encode(val, mut enc)?
+    let bytes: [u8] = enc.as_bytes()
+    let n: u64 = bytes.len()
+    if n > dst.len() {
+        fail BincodeError.UnexpectedEnd { additional: n - dst.len() }
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[0u64..n], bytes)
+    }
+    n
+}
+
+/// Encode with a custom closure into an owned `Vec<u8>`.
+@inline
+pub fn encode_with(cfg: Config, f: (mut Encoder) -> () fails E) -> Vec<u8> fails E {
+    let enc: Encoder = Encoder.with_capacity(cfg, 256u64)
+    f(mut enc)?
+    enc.into_vec()
+}
+
+/// Decode `T` from the front of `src`, returning `(value, bytes_read)` (matching `bincode::decode_from_slice`).
+@inline(always)
+pub fn decode_from_slice<T: Decode>(src: [u8], cfg: Config) -> (T, u64) from {} fails { BincodeError } {
+    let d: Decoder = Decoder.new(src, cfg)
+    let val: T = d.decode_value<T>()?
+    (move val, d.pos())
+}
+
+/// Decode `T` from `src` and verify no trailing unread bytes remain.
+@inline(always)
+pub fn decode_from_slice_exact<T: Decode>(src: [u8], cfg: Config) -> T from {} fails { BincodeError } {
+    let d: Decoder = Decoder.new(src, cfg)
+    let val: T = d.decode_value<T>()?
+    d.finish()?
+    val
+}
+
+/// Decode with a custom closure from `src`, returning `(result, bytes_read)`.
+@inline
+pub fn decode_with<T>(
+    src: [u8],
+    cfg: Config,
+    f: (Decoder) -> (T, DecodeState) from {} fails E,
+) -> (T, u64) from {} fails E {
+    let d: Decoder = Decoder.new(src, cfg)
+    let (val, st): (T, DecodeState) = f(d)?
+    (move val, st.pos)
+}
+
+/// Measure exact encoded byte length of `val` under `cfg`.
+@inline
+pub fn measure_size<T: Encode>(val: T, cfg: Config) -> u64 fails { BincodeError } {
+    let enc: Encoder = Encoder.new(cfg)
+    Encode.encode(val, mut enc)?
+    enc.len()
+}

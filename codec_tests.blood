@@ -1,0 +1,465 @@
+/// Comprehensive codec conformance tests across all 4 Bincode configs (LE/BE × Varint/Fixint),
+/// upstream wire vectors, char UTF-8, IEEE-754 floats, Duration, limits/DoS, and zero-alloc proofs.
+namespace bincode
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn all_four_configs() -> [Config; 4] {
+    [
+        Config.standard(),
+        Config.legacy(),
+        Config.standard().with_big_endian(),
+        Config.legacy().with_big_endian(),
+    ]
+}
+
+priv fn roundtrip_4<T: Encode + EncodeSlice + Decode + Eq>(val: T) fails { BincodeError } {
+    let cfgs: [Config; 4] = all_four_configs()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let cfg: Config = cfgs[i]
+        let vec_bytes: Vec<u8> = encode_to_vec(val, cfg)?
+        let buf: [u8; 512] = [0u8; 512]
+        let n: u64 = encode_into_slice(val, mut buf, cfg)?
+        assert n == vec_bytes.len()
+        assert slice_eq(buf[0u64..n], vec_bytes.view_of())
+        assert measure_size(val, cfg)? == n
+        let (decoded, read_n): (T, u64) = decode_from_slice<T>(vec_bytes.view_of(), cfg)?
+        assert read_n == n
+        assert decoded == val
+        i += 1u64
+    }
+    assert i == 4u64
+}
+
+test "four_config_matrix_primitives" {
+    roundtrip_4(())?
+    roundtrip_4(false)?
+    roundtrip_4(true)?
+    roundtrip_4(0u8)?
+    roundtrip_4(255u8)?
+    roundtrip_4(-128i8)?
+    roundtrip_4(127i8)?
+    roundtrip_4(5u16)?
+    roundtrip_4(65535u16)?
+    roundtrip_4(-32768i16)?
+    roundtrip_4(5u32)?
+    roundtrip_4(std.u32.MAX)?
+    roundtrip_4(std.i32.MIN)?
+    roundtrip_4(5u64)?
+    roundtrip_4(std.u64.MAX)?
+    roundtrip_4(std.i64.MIN)?
+    roundtrip_4(U128.from_halves(0x1234u64, 0x5678_9ABC_DEF0_1122u64))?
+    roundtrip_4(I128.MIN)?
+    roundtrip_4(I128.MAX)?
+    roundtrip_4("Hello 🌍 Blood Bincode v2!")?
+    roundtrip_4("")?
+
+    let opt_none: Option<u32> = .None
+    let opt_some: Option<u32> = .Some(1234u32)
+    roundtrip_4(opt_none)?
+    roundtrip_4(opt_some)?
+
+    let res_ok: Result<u32, u8> = .Ok(1555u32)
+    let res_err: Result<u32, u8> = .Err(15u8)
+    roundtrip_4(res_ok)?
+    roundtrip_4(res_err)?
+
+    roundtrip_4((0u32, std.i32.MAX))?
+    roundtrip_4((1u8, "abc", true))?
+    roundtrip_4((251u16, -99999i64, 42u32, "z"))?
+
+    let v: Vec<u32> = [0u32, 250u32, 251u32, 65535u32, 65536u32, 1_000_000u32]
+    roundtrip_4(v)?
+
+    let m: Map<str, i32> = Map.new<str, i32>()
+    m.insert("alpha", -10i32)
+    m.insert("beta", 300i32)
+    m.insert("gamma", 100_000i32)
+    let cfgs: [Config; 4] = all_four_configs()
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let enc: Vec<u8> = encode_to_vec(m, cfgs[ci])?
+        let (dec, used): (Map<str, i32>, u64) = decode_from_slice<Map<str, i32>>(enc.view_of(), cfgs[ci])?
+        assert used == enc.len()
+        assert dec.len() == 3u64
+        assert dec.lookup("alpha") == .Some(-10i32)
+        assert dec.lookup("beta") == .Some(300i32)
+        assert dec.lookup("gamma") == .Some(100_000i32)
+        ci += 1u64
+    }
+    assert ci == 4u64
+}
+
+test "bincode_v1_legacy_exact_wire_vectors" {
+    let legacy: Config = Config.legacy()
+
+    let t_enc: Vec<u8> = encode_to_vec((0u32, std.i32.MAX), legacy)?
+    assert slice_eq(t_enc.view_of(), [0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 127u8])
+
+    let opt_some: Option<u32> = .Some(123u32)
+    let o1: Vec<u8> = encode_to_vec(opt_some, legacy)?
+    assert slice_eq(o1.view_of(), [1u8, 123u8, 0u8, 0u8, 0u8])
+    let opt_none: Option<u32> = .None
+    let o0: Vec<u8> = encode_to_vec(opt_none, legacy)?
+    assert slice_eq(o0.view_of(), [0u8])
+
+    let list: Vec<u8> = [0u8, 1u8, 2u8]
+    let l_enc: Vec<u8> = encode_to_vec(list, legacy)?
+    assert slice_eq(l_enc.view_of(), [3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8])
+
+    let s_enc: Vec<u8> = encode_to_vec("Hello 🌍", legacy)?
+    assert slice_eq(
+        s_enc.view_of(),
+        [10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 72u8, 101u8, 108u8, 108u8, 111u8, 32u8, 0xF0u8, 0x9Fu8, 0x8Cu8, 0x8Du8],
+    )
+
+    let rok: Result<u8, u8> = .Ok(7u8)
+    let rerr: Result<u8, u8> = .Err(9u8)
+    assert slice_eq(encode_to_vec(rok, legacy)?.view_of(), [0u8, 0u8, 0u8, 0u8, 7u8])
+    assert slice_eq(encode_to_vec(rerr, legacy)?.view_of(), [1u8, 0u8, 0u8, 0u8, 9u8])
+    assert slice_eq(encode_to_vec(rok, Config.standard())?.view_of(), [0u8, 7u8])
+    assert slice_eq(encode_to_vec(rerr, Config.standard())?.view_of(), [1u8, 9u8])
+}
+
+test "bincode_v2_standard_exact_wire_vectors" {
+    let std_cfg: Config = Config.standard()
+
+    let p_enc: Vec<u8> = encode_to_vec((5u32, 10u32), std_cfg)?
+    assert slice_eq(p_enc.view_of(), [5u8, 10u8])
+
+    let s_enc: Vec<u8> = encode_to_vec("Hello world", std_cfg)?
+    assert slice_eq(
+        s_enc.view_of(),
+        [11u8, 72u8, 101u8, 108u8, 108u8, 111u8, 32u8, 119u8, 111u8, 114u8, 108u8, 100u8],
+    )
+
+    let os: Option<str> = .Some("Hello world")
+    let os_enc: Vec<u8> = encode_to_vec(os, std_cfg)?
+    assert os_enc.len() == 13u64 && os_enc[0u64] == 1u8 && os_enc[1u64] == 11u8
+
+    let arr_enc: Vec<u8> = encode_with(std_cfg) { mut enc =>
+        enc.write_raw([10u8, 20u8, 30u8, 40u8, 50u8])
+    }
+    assert slice_eq(arr_enc.view_of(), [10u8, 20u8, 30u8, 40u8, 50u8])
+    let d: Decoder = Decoder.standard(arr_enc.view_of())
+    let raw: [u8] = d.read_raw(5u64)?
+    assert slice_eq(raw, [10u8, 20u8, 30u8, 40u8, 50u8])
+    d.finish()?
+}
+
+test "char_utf8_1_to_4_bytes_and_invalid" {
+    let samples: [u32; 12] = [
+        0x0000u32, 0x0061u32, 0x007Fu32,
+        0x0080u32, 0x00C0u32, 0x07FFu32,
+        0x0800u32, 0x6587u32, 0xD7FFu32,
+        0xE000u32, 0x1F980u32, 0x10_FFFFu32,
+    ]
+    let expected_lens: [u64; 12] = [1u64, 1u64, 1u64, 2u64, 2u64, 2u64, 3u64, 3u64, 3u64, 3u64, 4u64, 4u64]
+
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let cp: u32 = samples[i]
+        let enc: Encoder = Encoder.standard()
+        enc.write_char(cp)?
+        let b: [u8] = enc.as_bytes()
+        assert b.len() == expected_lens[i]
+
+        let sbuf: [u8; 8] = [0u8; 8]
+        let se: SliceEncoder = SliceEncoder.standard()
+        se.write_char(mut sbuf, cp)?
+        assert se.bytes_written() == b.len()
+        assert slice_eq(sbuf[0u64..se.bytes_written()], b)
+
+        let sw: SizeWriter = SizeWriter.standard()
+        sw.add_char(cp)?
+        assert sw.total() == b.len()
+
+        let d: Decoder = Decoder.standard(b)
+        assert d.read_char()? == cp
+        d.finish()?
+        i += 1u64
+    }
+    assert i == 12u64
+
+    let enc_crab: Encoder = Encoder.standard()
+    enc_crab.write_char(0x1F980u32)?
+    assert slice_eq(enc_crab.as_bytes(), [0xF0u8, 0x9Fu8, 0xA6u8, 0x80u8])
+
+    let e_bad1: Encoder = Encoder.standard()
+    assert (try e_bad1.write_char(0xD800u32)) == .Err(BincodeError.InvalidCharEncoding { at: 0u64 })
+    assert (try e_bad1.write_char(0xDFFFu32)) == .Err(BincodeError.InvalidCharEncoding { at: 0u64 })
+    assert (try e_bad1.write_char(0x11_0000u32)) == .Err(BincodeError.InvalidCharEncoding { at: 0u64 })
+
+    let bad_1: Decoder = Decoder.standard([0x80u8])
+    assert (try bad_1.read_char()) == .Err(BincodeError.InvalidCharEncoding { at: 0u64 })
+
+    let bad_overlong: Decoder = Decoder.standard([0xC0u8, 0xAFu8])
+    assert (try bad_overlong.read_char()) == .Err(BincodeError.InvalidCharEncoding { at: 0u64 })
+
+    let bad_surr: Decoder = Decoder.standard([0xEDu8, 0xA0u8, 0x80u8])
+    assert (try bad_surr.read_char()) == .Err(BincodeError.InvalidCharEncoding { at: 0u64 })
+
+    let trunc: Decoder = Decoder.standard([0xF0u8, 0x9Fu8])
+    assert (try trunc.read_char()) == .Err(BincodeError.UnexpectedEnd { additional: 2u64 })
+}
+
+test "float_bit_exact_nan_subnormal_neg_zero" {
+    let f32_bits: [u32; 7] = [
+        0x0000_0000u32,
+        0x8000_0000u32,
+        0x0000_0001u32,
+        0x7F80_0000u32,
+        0xFF80_0000u32,
+        0x7FC1_2345u32,
+        0xFF80_0001u32,
+    ]
+    let f64_bits: [u64; 7] = [
+        0x0000_0000_0000_0000u64,
+        0x8000_0000_0000_0000u64,
+        0x0000_0000_0000_0001u64,
+        0x7FF0_0000_0000_0000u64,
+        0xFFF0_0000_0000_0000u64,
+        0x7FF8_1234_5678_9ABCu64,
+        0xFFF0_0000_0000_0001u64,
+    ]
+    let cfgs: [Config; 2] = [Config.standard(), Config.standard().with_big_endian()]
+    let ci: u64 = 0u64
+    while ci < 2u64 {
+        let i: u64 = 0u64
+        while i < f32_bits.len() {
+            let v32: f32 = std.f32.from_bits(f32_bits[i])
+            let enc32: Vec<u8> = encode_to_vec(v32, cfgs[ci])?
+            assert enc32.len() == 4u64
+            let (dec32, _): (f32, u64) = decode_from_slice<f32>(enc32.view_of(), cfgs[ci])?
+            assert dec32.to_bits() == f32_bits[i]
+
+            let v64: f64 = std.f64.from_bits(f64_bits[i])
+            let enc64: Vec<u8> = encode_to_vec(v64, cfgs[ci])?
+            assert enc64.len() == 8u64
+            let (dec64, _): (f64, u64) = decode_from_slice<f64>(enc64.view_of(), cfgs[ci])?
+            assert dec64.to_bits() == f64_bits[i]
+            i += 1u64
+        }
+        ci += 1u64
+    }
+    assert ci == 2u64
+}
+
+test "bool_option_result_strict_validation" {
+    assert (try decode_from_slice<bool>([2u8], Config.standard()))
+        == .Err(BincodeError.InvalidBooleanValue { byte: 2u8 })
+
+    assert (try decode_from_slice<Option<u8>>([2u8], Config.standard()))
+        == .Err(BincodeError.UnexpectedVariant { found: 2u32, min: 0u32, max: 1u32 })
+
+    assert (try decode_from_slice<Result<u8, u8>>([2u8], Config.standard()))
+        == .Err(BincodeError.UnexpectedVariant { found: 2u32, min: 0u32, max: 1u32 })
+}
+
+test "utf8_string_validation_and_zero_copy_views" {
+    let text: str = "São Paulo — αβγ — 0123456789abcdef0123456789"
+    let enc: Vec<u8> = encode_to_vec(text, Config.standard())?
+    let d: Decoder = Decoder.standard(enc.view_of())
+    let view_bytes: [u8] = d.read_str_bytes()?
+    assert view_bytes.len() == text.len() && view_bytes.len() == 52u64
+    d.finish()?
+
+    assert (try decode_from_slice<str>([3u8, 0xFFu8, 0xFEu8, 0xFDu8], Config.standard()))
+        == .Err(BincodeError.Utf8Error { at: 1u64 })
+}
+
+test "duration_wrapping_and_overflow" {
+    let wrap_bytes: Vec<u8> = encode_to_vec((std.u64.MAX - 4u64, std.u32.MAX), Config.standard())?
+    let (dur, _): (BincodeDuration, u64) = decode_from_slice<BincodeDuration>(wrap_bytes.view_of(), Config.standard())?
+    assert dur.secs == std.u64.MAX
+    assert dur.nanos == 294_967_295u32
+
+    let bad_bytes: Vec<u8> = encode_to_vec((std.u64.MAX, std.u32.MAX), Config.standard())?
+    assert (try decode_from_slice<BincodeDuration>(bad_bytes.view_of(), Config.standard()))
+        == .Err(BincodeError.InvalidDuration { secs: std.u64.MAX, nanos: std.u32.MAX })
+}
+
+test "nonzero_readers_accept_and_reject_zero" {
+    let enc: Encoder = Encoder.standard()
+    enc.write_u8(1u8)
+    enc.write_u16(252u16)
+    enc.write_u32(70_000u32)
+    enc.write_u64(5_000_000_000u64)
+    enc.write_i8(-5i8)
+    enc.write_i16(-300i16)
+    enc.write_i32(-90_000i32)
+    enc.write_i64(-9_000_000_000i64)
+    let d: Decoder = Decoder.standard(enc.as_bytes())
+    assert d.read_nonzero_u8()? == 1u8
+    assert d.read_nonzero_u16()? == 252u16
+    assert d.read_nonzero_u32()? == 70_000u32
+    assert d.read_nonzero_u64()? == 5_000_000_000u64
+    assert d.read_nonzero_i8()? == -5i8
+    assert d.read_nonzero_i16()? == -300i16
+    assert d.read_nonzero_i32()? == -90_000i32
+    assert d.read_nonzero_i64()? == -9_000_000_000i64
+    d.finish()?
+
+    let dz: Decoder = Decoder.standard([0u8])
+    assert (try dz.read_nonzero_u32()) == .Err(BincodeError.NonZeroTypeIsZero { expected: .U32 })
+}
+
+test "config_limit_and_container_dos_protection" {
+    let lim_cfg: Config = Config.standard().with_limit(100_000u64)
+
+    let bomb_max: Vec<u8> = encode_to_vec(std.u64.MAX, Config.standard())?
+    let bomb_over: Vec<u8> = encode_to_vec(100_000u64, Config.standard())?
+
+    let r_vec_max = try decode_from_slice<Vec<i32>>(bomb_max.view_of(), lim_cfg)
+    assert r_vec_max is .Err(BincodeError.LimitExceeded { .. })
+
+    let r_str_over = try decode_from_slice<str>(bomb_over.view_of(), lim_cfg)
+    assert r_str_over is .Err(BincodeError.LimitExceeded { .. })
+
+    let r_map_max = try decode_from_slice<Map<u32, u32>>(bomb_max.view_of(), lim_cfg)
+    assert r_map_max is .Err(BincodeError.LimitExceeded { .. })
+
+    let pair_bytes: Vec<u8> = encode_to_vec((1u32, 2u32), Config.standard())?
+    let (p_ok, _): ((u32, u32), u64) = decode_from_slice<(u32, u32)>(pair_bytes.view_of(), Config.standard().with_limit(8u64))?
+    assert p_ok == (1u32, 2u32)
+
+    let p_fail = try decode_from_slice<(u32, u32)>(pair_bytes.view_of(), Config.standard().with_limit(7u64))
+    assert p_fail is .Err(BincodeError.LimitExceeded { limit: 7u64, .. })
+}
+
+test "bulk_typed_slices_match_element_by_element" {
+    let cfgs: [Config; 4] = all_four_configs()
+    let xs_i32: Vec<i32> = [0i32, -1i32, 1i32, -126i32, 126i32, -40_000i32, 1_000_000i32, std.i32.MIN, std.i32.MAX]
+    let xs_u32: Vec<u32> = [0u32, 250u32, 251u32, 65535u32, 65536u32, std.u32.MAX]
+    let xs_f64: Vec<f64> = [0.0, -1.5, 3.141592653589793, 1.0e100, -2.5e-50]
+
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let cfg: Config = cfgs[ci]
+        let ref_i32: Vec<u8> = encode_to_vec(xs_i32, cfg)?
+        let enc_i32: Encoder = Encoder.new(cfg)
+        enc_i32.write_i32_slice(xs_i32.view_of())
+        assert slice_eq(enc_i32.as_bytes(), ref_i32.view_of())
+
+        let sbuf: [u8; 256] = [0u8; 256]
+        let se: SliceEncoder = SliceEncoder.new(cfg)
+        se.write_i32_slice(mut sbuf, xs_i32.view_of())?
+        assert slice_eq(sbuf[0u64..se.bytes_written()], ref_i32.view_of())
+
+        let di: Decoder = Decoder.new(enc_i32.as_bytes(), cfg)
+        let got_i32: Vec<i32> = di.read_i32_vec()?
+        assert got_i32 == xs_i32 && di.is_empty()
+
+        let ref_u32: Vec<u8> = encode_to_vec(xs_u32, cfg)?
+        let enc_u32: Encoder = Encoder.new(cfg)
+        enc_u32.write_u32_slice(xs_u32.view_of())
+        assert slice_eq(enc_u32.as_bytes(), ref_u32.view_of())
+        let du: Decoder = Decoder.new(enc_u32.as_bytes(), cfg)
+        assert du.read_u32_vec()? == xs_u32 && du.is_empty()
+
+        let ref_f64: Vec<u8> = encode_to_vec(xs_f64, cfg)?
+        let enc_f64: Encoder = Encoder.new(cfg)
+        enc_f64.write_f64_slice(xs_f64.view_of())
+        assert slice_eq(enc_f64.as_bytes(), ref_f64.view_of())
+        let df: Decoder = Decoder.new(enc_f64.as_bytes(), cfg)
+        let got_f64: Vec<f64> = df.read_f64_vec()?
+        assert got_f64.len() == xs_f64.len() && df.is_empty()
+        let fi: u64 = 0u64
+        while fi < xs_f64.len() {
+            assert got_f64[fi].to_bits() == xs_f64[fi].to_bits()
+            fi += 1u64
+        }
+        ci += 1u64
+    }
+    assert ci == 4u64
+}
+
+test "reusable_encoder_and_slice_buffer_full" {
+    let enc: Encoder = Encoder.with_capacity(Config.standard(), 64u64)
+    encode_into_encoder((10u32, "first"), mut enc)?
+    assert enc.len() == 7u64
+    encode_into_encoder((20u32, "second-longer"), mut enc)?
+    assert enc.len() == 15u64
+    let (pair, used): ((u32, str), u64) = decode_from_slice<(u32, str)>(enc.as_bytes(), Config.standard())?
+    assert pair == (20u32, "second-longer") && used == 15u64
+
+    let tiny: [u8; 4] = [0u8; 4]
+    assert (try encode_into_slice(std.u64.MAX, mut tiny, Config.standard()))
+        == .Err(BincodeError.UnexpectedEnd { additional: 5u64 })
+}
+
+test "decode_exact_and_trailing_bytes" {
+    let raw: [u8; 4] = [42u8, 1u8, 2u8, 3u8]
+    let (v, used): (u32, u64) = decode_from_slice<u32>(raw, Config.standard())?
+    assert v == 42u32 && used == 1u64
+
+    assert (try decode_from_slice_exact<u32>(raw, Config.standard()))
+        == .Err(BincodeError.TrailingBytes { remaining: 3u64 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_encode_decode_hot_path() -> bool fails { BincodeError } {
+    let buf: [u8; 128] = [0u8; 128]
+    let written: u64 = encode_into_slice_with(mut buf, Config.standard()) { mut se, mut dst =>
+        se.write_u64(mut dst, 1_700_000_000_000u64)?
+        se.write_i64(mut dst, -654_321i64)?
+        se.write_u32(mut dst, 42u32)?
+        se.write_i32(mut dst, -13i32)?
+        se.write_u16(mut dst, 300u16)?
+        se.write_bool(mut dst, true)?
+        se.write_f64(mut dst, 3.141592653589793f64)?
+        se.write_char(mut dst, 0x1F980u32)?
+        se.write_str(mut dst, "hello-zero-alloc")?
+        se.write_bytes(mut dst, [1u8, 2u8, 3u8, 4u8])?
+    }
+
+    let sw: SizeWriter = SizeWriter.standard()
+    sw.add_u64(1_700_000_000_000u64)
+    sw.add_i64(-654_321i64)
+    sw.add_u32(42u32)
+    sw.add_i32(-13i32)
+    sw.add_u16(300u16)
+    sw.add_bool()
+    sw.add_f64()
+    sw.add_char(0x1F980u32)?
+    sw.add_str("hello-zero-alloc")
+    sw.add_bytes_len(4u64)
+    if sw.total() != written { return false }
+
+    let d: Decoder = Decoder.standard(buf[0u64..written])
+    let a: u64 = d.read_u64()?
+    let b: i64 = d.read_i64()?
+    let c: u32 = d.read_u32()?
+    let e: i32 = d.read_i32()?
+    let f: u16 = d.read_u16()?
+    let g: bool = d.read_bool()?
+    let h: f64 = d.read_f64()?
+    let ch: u32 = d.read_char()?
+    let s_len: u64 = d.read_str_bytes()?.len()
+    let bs_len: u64 = d.read_bytes()?.len()
+    d.finish()?
+
+    a == 1_700_000_000_000u64
+        && b == -654_321i64
+        && c == 42u32
+        && e == -13i32
+        && f == 300u16
+        && g
+        && h.to_bits() == (3.141592653589793f64).to_bits()
+        && ch == 0x1F980u32
+        && s_len == 16u64
+        && bs_len == 4u64
+}
+
+test "zero_alloc_hot_paths_budget" {
+    assert zero_alloc_encode_decode_hot_path()?
+}

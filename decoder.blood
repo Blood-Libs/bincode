@@ -1,0 +1,829 @@
+/// Zero-copy Bincode `Decoder` (`SliceReader` cursor over `[u8]`) with:
+/// - `@derive(Copy)` cursor semantics (zero-cost bookmark/rewind),
+/// - constant-folded config dispatch (`Endian`, `IntEncoding`, `limit`),
+/// - inline 1-byte (`<= 250`) varint fast paths at every offset,
+/// - unaligned `load_u{16,32,64}_{le,be}` word loads,
+/// - raw 1..=4-byte UTF-8 `char` decoding,
+/// - bit-exact IEEE 754 `f32`/`f64`,
+/// - exact `bincode` 2.0 `claim_bytes` / `claim_container` / `unclaim_bytes` byte-limit accounting.
+namespace bincode
+
+/// Duration representation matching `core::time::Duration` (`secs: u64`, `nanos: u32 < 1e9`).
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct BincodeDuration {
+    pub secs: u64 = 0u64
+    pub nanos: u32 = 0u32
+}
+
+/// Create a normalized `BincodeDuration` (matching `core::time::Duration::new`), failing
+/// `InvalidDuration` if `secs + (nanos / 1_000_000_000)` overflows `u64`.
+@inline
+pub fn BincodeDuration.new(secs: u64, nanos: u32) -> BincodeDuration fails { BincodeError } {
+    let extra: u64 = (nanos / 1_000_000_000u32).to_u64()
+    if secs > std.u64.MAX - extra {
+        fail BincodeError.InvalidDuration { secs, nanos }
+    }
+    BincodeDuration {
+        secs: secs + extra,
+        nanos: nanos % 1_000_000_000u32,
+    }
+}
+
+/// Compact cursor state (`pos` + `bytes_read`) returned by `Decode.decode` so `Decoder` stays
+/// zero-copy and `@derive(Copy)` while preserving `Config.with_limit` accounting across nested types.
+@derive(Copy, Eq, Show)
+pub struct DecodeState {
+    pub pos: u64
+    pub bytes_read: u64
+}
+
+/// Zero-copy, `@derive(Copy)` Bincode wire-format cursor (`SliceReader`) over a borrowed `[u8]`.
+///
+/// All primitive reads, `read_raw`, `read_bytes`, `read_str_bytes`, and `read_char` perform
+/// **0 heap allocations**.
+@derive(Copy)
+pub struct Decoder {
+    priv data: [u8]
+    priv pos: u64
+    priv flags: u8
+    priv limit: u64
+    priv bytes_read: u64
+}
+
+/// Construct a `Decoder` at offset `0` with the given `Config`.
+@inline(always)
+pub fn Decoder.new(data: [u8], cfg: Config) -> Decoder {
+    Decoder {
+        data,
+        pos: 0u64,
+        flags: config_flags(cfg),
+        limit: config_limit_val(cfg),
+        bytes_read: 0u64,
+    }
+}
+
+/// Construct a `Decoder` with `Config.standard()` (LE + Varint + NoLimit).
+@inline(always)
+pub fn Decoder.standard(data: [u8]) -> Decoder {
+    Decoder.new(data, Config.standard())
+}
+
+/// Construct a `Decoder` with `Config.legacy()` (LE + Fixint + NoLimit).
+@inline(always)
+pub fn Decoder.legacy(data: [u8]) -> Decoder {
+    Decoder.new(data, Config.legacy())
+}
+
+/// Current byte offset into the source slice.
+@inline(always)
+pub fn Decoder.pos(d: Decoder) -> u64 { d.pos }
+
+/// Number of bytes claimed against `Config.with_limit` so far.
+@inline(always)
+pub fn Decoder.bytes_claimed(d: Decoder) -> u64 { d.bytes_read }
+
+/// Snapshot of `(pos, bytes_read)` for returning from `Decode.decode`.
+@inline(always)
+pub fn Decoder.state(d: Decoder) -> DecodeState {
+    DecodeState { pos: d.pos, bytes_read: d.bytes_read }
+}
+
+/// Advance cursor `pos` and `bytes_read` from a `DecodeState` (clamping `pos` to `data.len()`).
+@inline(always)
+pub fn Decoder.apply_state(mut d: Decoder, s: DecodeState) {
+    let n: u64 = d.data.len()
+    d.pos = if s.pos <= n { s.pos } else { n }
+    d.bytes_read = s.bytes_read
+}
+
+/// Active configuration of this decoder.
+@inline(always)
+pub fn Decoder.config(d: Decoder) -> Config { flags_to_config(d.flags, d.limit) }
+
+/// Number of unread bytes remaining.
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.remaining(d: Decoder) -> u64 {
+    let n: u64 = d.data.len()
+    if d.pos >= n { 0u64 } else { n - d.pos }
+}
+
+/// True if no unread bytes remain.
+@inline(always)
+pub fn Decoder.is_empty(d: Decoder) -> bool { d.pos >= d.data.len() }
+
+/// Borrow the unread tail slice `data[pos..]` without copying.
+@inline(always)
+pub fn Decoder.remaining_bytes(d: Decoder) -> [u8] {
+    d.data[d.pos..d.data.len()]
+}
+
+/// Verify that all input bytes have been consumed, failing `TrailingBytes` otherwise.
+@inline
+pub fn Decoder.finish(d: Decoder) fails { BincodeError } {
+    let rem: u64 = d.remaining()
+    if rem != 0u64 {
+        fail BincodeError.TrailingBytes { remaining: rem }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte-limit accounting (compiled away completely when `Config.limit == .None`)
+// ---------------------------------------------------------------------------
+
+/// Claim `n` bytes against the configured decode limit (no-op when unlimited).
+@inline(always)
+pub fn Decoder.claim_bytes(mut d: Decoder, n: u64) fails { BincodeError } {
+    if (d.flags & CFG_HAS_LIMIT) == 0u8 {
+        return
+    }
+    if n > d.limit || d.bytes_read > d.limit - n {
+        let attempted: u64 = if d.bytes_read <= std.u64.MAX - n { d.bytes_read + n } else { std.u64.MAX }
+        fail BincodeError.LimitExceeded { limit: d.limit, attempted }
+    }
+    d.bytes_read += n
+}
+
+/// Claim `count * elem_size` bytes for an upcoming container allocation (overflow-safe).
+@inline(always)
+pub fn Decoder.claim_container(mut d: Decoder, count: u64, elem_size: u64) fails { BincodeError } {
+    if (d.flags & CFG_HAS_LIMIT) == 0u8 {
+        return
+    }
+    if elem_size == 0u64 {
+        return
+    }
+    if count > d.limit / elem_size {
+        fail BincodeError.LimitExceeded { limit: d.limit, attempted: std.u64.MAX }
+    }
+    d.claim_bytes(count * elem_size)?
+}
+
+/// Reclaim `n` previously claimed container bytes immediately before decoding each element.
+@inline(always)
+pub fn Decoder.unclaim_bytes(mut d: Decoder, n: u64) {
+    if (d.flags & CFG_HAS_LIMIT) != 0u8 {
+        d.bytes_read = if d.bytes_read >= n { d.bytes_read - n } else { 0u64 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive readers (zero-allocation, single bounds check on hot paths)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn Decoder.read_unit(mut _d: Decoder) {}
+
+/// Read a single raw `u8`.
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_u8(mut d: Decoder) -> u8 fails { BincodeError } {
+    d.claim_bytes(1u64)?
+    let pos: u64 = d.pos
+    if pos >= d.data.len() {
+        fail BincodeError.UnexpectedEnd { additional: 1u64 }
+    }
+    let b: u8 = d.data[pos]
+    d.pos = pos + 1u64
+    b
+}
+
+/// Read a single two's-complement `i8`.
+@inline(always)
+pub fn Decoder.read_i8(mut d: Decoder) -> i8 fails { BincodeError } {
+    d.read_u8()?.to_i8()
+}
+
+/// Read a strict `bool` (`0 -> false`, `1 -> true`, `>= 2 -> InvalidBooleanValue`).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_bool(mut d: Decoder) -> bool fails { BincodeError } {
+    d.claim_bytes(1u64)?
+    let pos: u64 = d.pos
+    if pos >= d.data.len() {
+        fail BincodeError.UnexpectedEnd { additional: 1u64 }
+    }
+    let b: u8 = d.data[pos]
+    if b == 0u8 {
+        d.pos = pos + 1u64
+        false
+    } else if b == 1u8 {
+        d.pos = pos + 1u64
+        true
+    } else {
+        fail BincodeError.InvalidBooleanValue { byte: b }
+    }
+}
+
+/// Read an `Option` discriminant (`0 -> false`/None, `1 -> true`/Some; always 1 byte).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_option_tag(mut d: Decoder) -> bool fails { BincodeError } {
+    d.claim_bytes(1u64)?
+    let pos: u64 = d.pos
+    if pos >= d.data.len() {
+        fail BincodeError.UnexpectedEnd { additional: 1u64 }
+    }
+    let b: u8 = d.data[pos]
+    if b == 0u8 {
+        d.pos = pos + 1u64
+        false
+    } else if b == 1u8 {
+        d.pos = pos + 1u64
+        true
+    } else {
+        fail BincodeError.UnexpectedVariant { found: b.to_u32(), min: 0u32, max: 1u32 }
+    }
+}
+
+/// Read a `u16` according to `Config` (`Varint` or `Fixint`, `Little` or `Big`).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_u16(mut d: Decoder) -> u16 fails { BincodeError } {
+    d.claim_bytes(2u64)?
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) == 0u8 {
+        let (v, used) = decode_varint_u16_at(d.data, d.pos, be)?
+        d.pos += used
+        v
+    } else {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        if n < 2u64 || pos > n - 2u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 2u64 - rem }
+        }
+        let v: u16 = if be {
+            std.bytes.load_u16_be(d.data, pos)
+        } else {
+            std.bytes.load_u16_le(d.data, pos)
+        }
+        d.pos = pos + 2u64
+        v
+    }
+}
+
+/// Read a `u32` according to `Config`.
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_u32(mut d: Decoder) -> u32 fails { BincodeError } {
+    d.claim_bytes(4u64)?
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) == 0u8 {
+        let (v, used) = decode_varint_u32_at(d.data, d.pos, be)?
+        d.pos += used
+        v
+    } else {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        if n < 4u64 || pos > n - 4u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 4u64 - rem }
+        }
+        let v: u32 = if be {
+            std.bytes.load_u32_be(d.data, pos)
+        } else {
+            std.bytes.load_u32_le(d.data, pos)
+        }
+        d.pos = pos + 4u64
+        v
+    }
+}
+
+/// Read a `u64` according to `Config`.
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_u64(mut d: Decoder) -> u64 fails { BincodeError } {
+    d.claim_bytes(8u64)?
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) == 0u8 {
+        let (v, used) = decode_varint_u64_at(d.data, d.pos, be)?
+        d.pos += used
+        v
+    } else {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        if n < 8u64 || pos > n - 8u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 8u64 - rem }
+        }
+        let v: u64 = if be {
+            std.bytes.load_u64_be(d.data, pos)
+        } else {
+            std.bytes.load_u64_le(d.data, pos)
+        }
+        d.pos = pos + 8u64
+        v
+    }
+}
+
+/// Read a `usize` (encoded on the wire as `u64`).
+@inline(always)
+pub fn Decoder.read_usize(mut d: Decoder) -> u64 fails { BincodeError } {
+    d.read_u64()?
+}
+
+/// Read a `U128` according to `Config`.
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_u128(mut d: Decoder) -> U128 fails { BincodeError } {
+    d.claim_bytes(16u64)?
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) == 0u8 {
+        let (v, used) = decode_varint_u128_at(d.data, d.pos, be)?
+        d.pos += used
+        v
+    } else {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        if n < 16u64 || pos > n - 16u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 16u64 - rem }
+        }
+        let res: U128 = if be {
+            let hi: u64 = std.bytes.load_u64_be(d.data, pos)
+            let lo: u64 = std.bytes.load_u64_be(d.data, pos + 8u64)
+            U128 { lo, hi }
+        } else {
+            let lo: u64 = std.bytes.load_u64_le(d.data, pos)
+            let hi: u64 = std.bytes.load_u64_le(d.data, pos + 8u64)
+            U128 { lo, hi }
+        }
+        d.pos = pos + 16u64
+        res
+    }
+}
+
+/// Read an `i16` (ZigZag varint under `Varint`, two's complement under `Fixint`).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_i16(mut d: Decoder) -> i16 fails { BincodeError } {
+    d.claim_bytes(2u64)?
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) == 0u8 {
+        let (v, used) = decode_varint_i16_at(d.data, d.pos, be)?
+        d.pos += used
+        v
+    } else {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        if n < 2u64 || pos > n - 2u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 2u64 - rem }
+        }
+        let v: i16 = if be {
+            std.bytes.load_u16_be(d.data, pos).to_i16()
+        } else {
+            std.bytes.load_u16_le(d.data, pos).to_i16()
+        }
+        d.pos = pos + 2u64
+        v
+    }
+}
+
+/// Read an `i32` (ZigZag varint under `Varint`, two's complement under `Fixint`).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_i32(mut d: Decoder) -> i32 fails { BincodeError } {
+    d.claim_bytes(4u64)?
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) == 0u8 {
+        let (v, used) = decode_varint_i32_at(d.data, d.pos, be)?
+        d.pos += used
+        v
+    } else {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        if n < 4u64 || pos > n - 4u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 4u64 - rem }
+        }
+        let v: i32 = if be {
+            std.bytes.load_u32_be(d.data, pos).to_i32()
+        } else {
+            std.bytes.load_u32_le(d.data, pos).to_i32()
+        }
+        d.pos = pos + 4u64
+        v
+    }
+}
+
+/// Read an `i64` (ZigZag varint under `Varint`, two's complement under `Fixint`).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_i64(mut d: Decoder) -> i64 fails { BincodeError } {
+    d.claim_bytes(8u64)?
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) == 0u8 {
+        let (v, used) = decode_varint_i64_at(d.data, d.pos, be)?
+        d.pos += used
+        v
+    } else {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        if n < 8u64 || pos > n - 8u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 8u64 - rem }
+        }
+        let v: i64 = if be {
+            std.bytes.load_u64_be(d.data, pos).to_i64()
+        } else {
+            std.bytes.load_u64_le(d.data, pos).to_i64()
+        }
+        d.pos = pos + 8u64
+        v
+    }
+}
+
+/// Read an `isize` (encoded on the wire as `i64`).
+@inline(always)
+pub fn Decoder.read_isize(mut d: Decoder) -> i64 fails { BincodeError } {
+    d.read_i64()?
+}
+
+/// Read an `I128` (ZigZag varint under `Varint`, two's complement under `Fixint`).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_i128(mut d: Decoder) -> I128 fails { BincodeError } {
+    d.claim_bytes(16u64)?
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) == 0u8 {
+        let (v, used) = decode_varint_i128_at(d.data, d.pos, be)?
+        d.pos += used
+        v
+    } else {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        if n < 16u64 || pos > n - 16u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 16u64 - rem }
+        }
+        let res: I128 = if be {
+            let hi: u64 = std.bytes.load_u64_be(d.data, pos)
+            let lo: u64 = std.bytes.load_u64_be(d.data, pos + 8u64)
+            I128 { lo, hi }
+        } else {
+            let lo: u64 = std.bytes.load_u64_le(d.data, pos)
+            let hi: u64 = std.bytes.load_u64_le(d.data, pos + 8u64)
+            I128 { lo, hi }
+        }
+        d.pos = pos + 16u64
+        res
+    }
+}
+
+/// Read a 4-byte IEEE 754 `f32` in configured endianness, preserving exact NaN/subnormal bits.
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_f32(mut d: Decoder) -> f32 fails { BincodeError } {
+    d.claim_bytes(4u64)?
+    let pos: u64 = d.pos
+    let n: u64 = d.data.len()
+    if n < 4u64 || pos > n - 4u64 {
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        fail BincodeError.UnexpectedEnd { additional: 4u64 - rem }
+    }
+    let bits: u32 = if (d.flags & CFG_BIG_ENDIAN) != 0u8 {
+        std.bytes.load_u32_be(d.data, pos)
+    } else {
+        std.bytes.load_u32_le(d.data, pos)
+    }
+    d.pos = pos + 4u64
+    std.f32.from_bits(bits)
+}
+
+/// Read an 8-byte IEEE 754 `f64` in configured endianness, preserving exact NaN/subnormal bits.
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_f64(mut d: Decoder) -> f64 fails { BincodeError } {
+    d.claim_bytes(8u64)?
+    let pos: u64 = d.pos
+    let n: u64 = d.data.len()
+    if n < 8u64 || pos > n - 8u64 {
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        fail BincodeError.UnexpectedEnd { additional: 8u64 - rem }
+    }
+    let bits: u64 = if (d.flags & CFG_BIG_ENDIAN) != 0u8 {
+        std.bytes.load_u64_be(d.data, pos)
+    } else {
+        std.bytes.load_u64_le(d.data, pos)
+    }
+    d.pos = pos + 8u64
+    std.f64.from_bits(bits)
+}
+
+/// Read a Bincode v2 `char`: raw 1..=4-byte UTF-8 sequence (no length prefix).
+/// Performs 0 heap allocations and validates canonical UTF-8 (rejects surrogates & overlongs).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_char(mut d: Decoder) -> u32 fails { BincodeError } {
+    let pos: u64 = d.pos
+    let n: u64 = d.data.len()
+    if pos >= n {
+        fail BincodeError.UnexpectedEnd { additional: 1u64 }
+    }
+    let b0: u8 = d.data[pos]
+    if b0 < 0x80u8 {
+        d.claim_bytes(1u64)?
+        d.pos = pos + 1u64
+        return b0.to_u32()
+    }
+    let width: u64 = if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        2u64
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        3u64
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        4u64
+    } else {
+        fail BincodeError.InvalidCharEncoding { at: pos }
+    }
+    d.claim_bytes(width)?
+    if width > n - pos {
+        fail BincodeError.UnexpectedEnd { additional: width - (n - pos) }
+    }
+    let slice: [u8] = d.data[pos..pos + width]
+    let dec: std.text.Decoded = try {
+        std.bytes.decode_utf8_at(slice, 0u64)?
+    } catch {
+        std.Malformed { .. } => fail BincodeError.InvalidCharEncoding { at: pos }
+    }
+    if dec.len != width {
+        fail BincodeError.InvalidCharEncoding { at: pos }
+    }
+    d.pos = pos + width
+    dec.c
+}
+
+/// Read `count` raw bytes as a zero-copy `[u8]` slice (for fixed-length `[u8; N]` arrays).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_raw(mut d: Decoder, count: u64) -> [u8] fails { BincodeError } {
+    d.claim_bytes(count)?
+    let pos: u64 = d.pos
+    let n: u64 = d.data.len()
+    if count > n || pos > n - count {
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        fail BincodeError.UnexpectedEnd { additional: count - rem }
+    }
+    d.pos = pos + count
+    d.data[pos..pos + count]
+}
+
+/// Read a length-prefixed byte slice as a zero-copy `[u8]` view (0 heap allocs).
+@inline(always)
+@overflow(wrap)
+pub fn Decoder.read_bytes(mut d: Decoder) -> [u8] fails { BincodeError } {
+    let len: u64 = d.read_u64()?
+    d.claim_bytes(len)?
+    let pos: u64 = d.pos
+    let n: u64 = d.data.len()
+    if len > n || pos > n - len {
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        fail BincodeError.UnexpectedEnd { additional: len - rem }
+    }
+    d.pos = pos + len
+    d.data[pos..pos + len]
+}
+
+/// Read a length-prefixed byte slice into an owned `Vec<u8>` (single copy, no zero-fill).
+@inline(always)
+pub fn Decoder.read_vec_u8(mut d: Decoder) -> Vec<u8> fails { BincodeError } {
+    let slice: [u8] = d.read_bytes()?
+    slice.to_vec()
+}
+
+/// Read a length-prefixed UTF-8 string as a **zero-copy, validated** `[u8]` slice (0 heap allocs).
+@inline(always)
+pub fn Decoder.read_str_bytes(mut d: Decoder) -> [u8] fails { BincodeError } {
+    let slice: [u8] = d.read_bytes()?
+    let start: u64 = d.pos - slice.len()
+    try {
+        std.bytes.validate_utf8(slice)?
+    } catch {
+        std.Malformed { at } => fail BincodeError.Utf8Error { at: start + at }
+    }
+    slice
+}
+
+/// Read a length-prefixed UTF-8 string as an owned `str` (inline 23B SSO = 0 heap allocs for short strings).
+@inline(always)
+pub fn Decoder.read_str(mut d: Decoder) -> str fails { BincodeError } {
+    let slice: [u8] = d.read_bytes()?
+    let start: u64 = d.pos - slice.len()
+    try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { at } => fail BincodeError.Utf8Error { at: start + at }
+    }
+}
+
+/// Read a `Result` discriminant (`0 -> true`/Ok, `1 -> false`/Err; `u32` via configured `IntEncoding`).
+@inline(always)
+pub fn Decoder.read_result_tag(mut d: Decoder) -> bool fails { BincodeError } {
+    let tag: u32 = d.read_u32()?
+    if tag == 0u32 {
+        true
+    } else if tag == 1u32 {
+        false
+    } else {
+        fail BincodeError.UnexpectedVariant { found: tag, min: 0u32, max: 1u32 }
+    }
+}
+
+/// Read an enum variant discriminant (`u32` via configured `IntEncoding`).
+@inline(always)
+pub fn Decoder.read_variant_index(mut d: Decoder) -> u32 fails { BincodeError } {
+    d.read_u32()?
+}
+
+/// Read a sequence/Vec length prefix (`u64` via configured `IntEncoding`).
+@inline(always)
+pub fn Decoder.read_seq_len(mut d: Decoder) -> u64 fails { BincodeError } {
+    d.read_u64()?
+}
+
+/// Read a map entry count prefix (`u64` via configured `IntEncoding`).
+@inline(always)
+pub fn Decoder.read_map_len(mut d: Decoder) -> u64 fails { BincodeError } {
+    d.read_u64()?
+}
+
+/// Read and validate a `BincodeDuration` (`secs: u64`, `nanos: u32`).
+@inline
+pub fn Decoder.read_duration(mut d: Decoder) -> BincodeDuration fails { BincodeError } {
+    let secs: u64 = d.read_u64()?
+    let nanos: u32 = d.read_u32()?
+    BincodeDuration.new(secs, nanos)?
+}
+
+// --- NonZero integer readers (matching `bincode` NonZero* error checks) ---
+
+@inline pub fn Decoder.read_nonzero_u8(mut d: Decoder) -> u8 fails { BincodeError } {
+    let v: u8 = d.read_u8()?
+    if v == 0u8 { fail BincodeError.NonZeroTypeIsZero { expected: .U8 } }
+    v
+}
+
+@inline pub fn Decoder.read_nonzero_u16(mut d: Decoder) -> u16 fails { BincodeError } {
+    let v: u16 = d.read_u16()?
+    if v == 0u16 { fail BincodeError.NonZeroTypeIsZero { expected: .U16 } }
+    v
+}
+
+@inline pub fn Decoder.read_nonzero_u32(mut d: Decoder) -> u32 fails { BincodeError } {
+    let v: u32 = d.read_u32()?
+    if v == 0u32 { fail BincodeError.NonZeroTypeIsZero { expected: .U32 } }
+    v
+}
+
+@inline pub fn Decoder.read_nonzero_u64(mut d: Decoder) -> u64 fails { BincodeError } {
+    let v: u64 = d.read_u64()?
+    if v == 0u64 { fail BincodeError.NonZeroTypeIsZero { expected: .U64 } }
+    v
+}
+
+@inline pub fn Decoder.read_nonzero_i8(mut d: Decoder) -> i8 fails { BincodeError } {
+    let v: i8 = d.read_i8()?
+    if v == 0i8 { fail BincodeError.NonZeroTypeIsZero { expected: .I8 } }
+    v
+}
+
+@inline pub fn Decoder.read_nonzero_i16(mut d: Decoder) -> i16 fails { BincodeError } {
+    let v: i16 = d.read_i16()?
+    if v == 0i16 { fail BincodeError.NonZeroTypeIsZero { expected: .I16 } }
+    v
+}
+
+@inline pub fn Decoder.read_nonzero_i32(mut d: Decoder) -> i32 fails { BincodeError } {
+    let v: i32 = d.read_i32()?
+    if v == 0i32 { fail BincodeError.NonZeroTypeIsZero { expected: .I32 } }
+    v
+}
+
+@inline pub fn Decoder.read_nonzero_i64(mut d: Decoder) -> i64 fails { BincodeError } {
+    let v: i64 = d.read_i64()?
+    if v == 0i64 { fail BincodeError.NonZeroTypeIsZero { expected: .I64 } }
+    v
+}
+
+// --- Bulk typed Vec readers (single bounds check in Fixint + anti-OOM pre-cap) ---
+
+@inline
+@overflow(wrap)
+pub fn Decoder.read_i32_vec(mut d: Decoder) -> Vec<i32> fails { BincodeError } {
+    let len: u64 = d.read_u64()?
+    d.claim_container(len, 4u64)?
+    if len == 0u64 { return [] }
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) != 0u8 {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        if len > rem / 4u64 {
+            let need: u64 = if len <= std.u64.MAX / 4u64 { len * 4u64 - rem } else { std.u64.MAX }
+            fail BincodeError.UnexpectedEnd { additional: need }
+        }
+        let out: Vec<i32> = Vec.with_capacity<i32>(len)
+        let i: u64 = 0u64
+        if !be {
+            while i < len {
+                out.push(std.bytes.load_u32_le(d.data, pos + i * 4u64).to_i32())
+                i += 1u64
+            }
+        } else {
+            while i < len {
+                out.push(std.bytes.load_u32_be(d.data, pos + i * 4u64).to_i32())
+                i += 1u64
+            }
+        }
+        d.pos = pos + len * 4u64
+        out
+    } else {
+        let rem: u64 = d.remaining()
+        let cap: u64 = if len <= rem { len } else { rem }
+        let out: Vec<i32> = Vec.with_capacity<i32>(cap)
+        let i: u64 = 0u64
+        while i < len {
+            let (v, used) = decode_varint_i32_at(d.data, d.pos, be)?
+            d.pos += used
+            out.push(v)
+            i += 1u64
+        }
+        out
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Decoder.read_u32_vec(mut d: Decoder) -> Vec<u32> fails { BincodeError } {
+    let len: u64 = d.read_u64()?
+    d.claim_container(len, 4u64)?
+    if len == 0u64 { return [] }
+    let be: bool = (d.flags & CFG_BIG_ENDIAN) != 0u8
+    if (d.flags & CFG_FIXINT) != 0u8 {
+        let pos: u64 = d.pos
+        let n: u64 = d.data.len()
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        if len > rem / 4u64 {
+            let need: u64 = if len <= std.u64.MAX / 4u64 { len * 4u64 - rem } else { std.u64.MAX }
+            fail BincodeError.UnexpectedEnd { additional: need }
+        }
+        let out: Vec<u32> = Vec.with_capacity<u32>(len)
+        let i: u64 = 0u64
+        if !be {
+            while i < len {
+                out.push(std.bytes.load_u32_le(d.data, pos + i * 4u64))
+                i += 1u64
+            }
+        } else {
+            while i < len {
+                out.push(std.bytes.load_u32_be(d.data, pos + i * 4u64))
+                i += 1u64
+            }
+        }
+        d.pos = pos + len * 4u64
+        out
+    } else {
+        let rem: u64 = d.remaining()
+        let cap: u64 = if len <= rem { len } else { rem }
+        let out: Vec<u32> = Vec.with_capacity<u32>(cap)
+        let i: u64 = 0u64
+        while i < len {
+            let (v, used) = decode_varint_u32_at(d.data, d.pos, be)?
+            d.pos += used
+            out.push(v)
+            i += 1u64
+        }
+        out
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Decoder.read_f64_vec(mut d: Decoder) -> Vec<f64> fails { BincodeError } {
+    let len: u64 = d.read_u64()?
+    d.claim_container(len, 8u64)?
+    if len == 0u64 { return [] }
+    let pos: u64 = d.pos
+    let n: u64 = d.data.len()
+    let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+    if len > rem / 8u64 {
+        let need: u64 = if len <= std.u64.MAX / 8u64 { len * 8u64 - rem } else { std.u64.MAX }
+        fail BincodeError.UnexpectedEnd { additional: need }
+    }
+    let out: Vec<f64> = Vec.with_capacity<f64>(len)
+    let i: u64 = 0u64
+    if (d.flags & CFG_BIG_ENDIAN) == 0u8 {
+        while i < len {
+            out.push(std.f64.from_bits(std.bytes.load_u64_le(d.data, pos + i * 8u64)))
+            i += 1u64
+        }
+    } else {
+        while i < len {
+            out.push(std.f64.from_bits(std.bytes.load_u64_be(d.data, pos + i * 8u64)))
+            i += 1u64
+        }
+    }
+    d.pos = pos + len * 8u64
+    out
+}

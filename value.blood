@@ -1,0 +1,547 @@
+/// Dynamic typed schema (`BincodeSchema`) and lossless runtime value (`BincodeValue`) codec
+/// for Bincode v2 (`standard`) and v1 (`legacy`) with nesting depth guards and zero-trap
+/// resilience against arbitrary untrusted byte streams.
+namespace bincode
+
+/// Maximum default nesting depth for dynamic schema encode/decode.
+pub const DEFAULT_MAX_DEPTH: u64 = 128u64
+
+/// Named field descriptor inside a `BincodeSchema.Struct` or struct enum variant.
+@derive(Eq, Show)
+pub struct SchemaField {
+    pub name: str
+    pub ty: BincodeSchema
+}
+
+/// Named variant descriptor inside a `BincodeSchema.Enum`.
+@derive(Eq, Show)
+pub struct SchemaVariant {
+    pub name: str
+    pub fields: Vec<BincodeSchema>
+}
+
+/// Complete Bincode type schema for dynamic schema-guided encoding and decoding.
+@derive(Eq, Show)
+pub enum BincodeSchema {
+    Unit
+    Bool
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    U128
+    I128
+    F32
+    F64
+    Char
+    Str
+    Bytes
+    Option(Box<BincodeSchema>)
+    Result { pub ok: Box<BincodeSchema>, pub err: Box<BincodeSchema> }
+    Array { pub element: Box<BincodeSchema>, pub len: u64 }
+    Seq(Box<BincodeSchema>)
+    Map { pub key: Box<BincodeSchema>, pub val: Box<BincodeSchema> }
+    Tuple(Vec<BincodeSchema>)
+    Struct(Vec<SchemaField>)
+    Enum(Vec<SchemaVariant>)
+}
+
+pub fn SchemaField.new(name: str, move ty: BincodeSchema) -> SchemaField {
+    SchemaField { name: name.clone(), ty: move ty }
+}
+
+pub fn SchemaVariant.unit(name: str) -> SchemaVariant {
+    SchemaVariant { name: name.clone(), fields: [] }
+}
+
+pub fn SchemaVariant.new(name: str, move fields: Vec<BincodeSchema>) -> SchemaVariant {
+    SchemaVariant { name: name.clone(), fields: move fields }
+}
+
+pub fn BincodeSchema.option(move inner: BincodeSchema) -> BincodeSchema {
+    .Option(Box.new(move inner))
+}
+
+pub fn BincodeSchema.result(move ok: BincodeSchema, move err: BincodeSchema) -> BincodeSchema {
+    .Result { ok: Box.new(move ok), err: Box.new(move err) }
+}
+
+pub fn BincodeSchema.array(move element: BincodeSchema, len: u64) -> BincodeSchema {
+    .Array { element: Box.new(move element), len }
+}
+
+pub fn BincodeSchema.seq(move element: BincodeSchema) -> BincodeSchema {
+    .Seq(Box.new(move element))
+}
+
+pub fn BincodeSchema.map(move key: BincodeSchema, move val: BincodeSchema) -> BincodeSchema {
+    .Map { key: Box.new(move key), val: Box.new(move val) }
+}
+
+/// Key-value entry inside `BincodeValue.Map`.
+@derive(Eq, Show)
+pub struct ValueEntry {
+    pub key: BincodeValue
+    pub val: BincodeValue
+}
+
+pub fn ValueEntry.new(move key: BincodeValue, move val: BincodeValue) -> ValueEntry {
+    ValueEntry { key: move key, val: move val }
+}
+
+/// Lossless dynamic Bincode value supporting all primitive, collection, tuple, struct,
+/// `Option`, `Result`, fixed array, and enum types (including full 128-bit integers and
+/// exact float bit representations).
+@derive(Eq, Show)
+pub enum BincodeValue {
+    Unit
+    Bool(bool)
+    U8(u8)
+    I8(i8)
+    U16(u16)
+    I16(i16)
+    U32(u32)
+    I32(i32)
+    U64(u64)
+    I64(i64)
+    U128(U128)
+    I128(I128)
+    F32Bits(u32)
+    F64Bits(u64)
+    Char(u32)
+    Str(str)
+    Bytes(Vec<u8>)
+    OptNone
+    OptSome(Box<BincodeValue>)
+    ResOk(Box<BincodeValue>)
+    ResErr(Box<BincodeValue>)
+    Array(Vec<BincodeValue>)
+    Seq(Vec<BincodeValue>)
+    Map(Vec<ValueEntry>)
+    Tuple(Vec<BincodeValue>)
+    Struct(Vec<BincodeValue>)
+    Enum { pub variant: u32, pub fields: Vec<BincodeValue> }
+}
+
+pub fn BincodeValue.f32(v: f32) -> BincodeValue { .F32Bits(v.to_bits()) }
+pub fn BincodeValue.f64(v: f64) -> BincodeValue { .F64Bits(v.to_bits()) }
+pub fn BincodeValue.some(move v: BincodeValue) -> BincodeValue { .OptSome(Box.new(move v)) }
+pub fn BincodeValue.ok(move v: BincodeValue) -> BincodeValue { .ResOk(Box.new(move v)) }
+pub fn BincodeValue.err(move v: BincodeValue) -> BincodeValue { .ResErr(Box.new(move v)) }
+
+// ---------------------------------------------------------------------------
+// Schema-driven encoding into `Encoder` and zero-alloc `SliceEncoder`
+// ---------------------------------------------------------------------------
+
+priv fn encode_value_rec(
+    schema: BincodeSchema,
+    val: BincodeValue,
+    mut enc: Encoder,
+    depth: u64,
+    max_depth: u64,
+) fails { BincodeError } {
+    if depth > max_depth {
+        fail BincodeError.MaxDepthExceeded { max_depth }
+    }
+    match schema {
+        .Unit => match val {
+            .Unit => {},
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Bool => match val {
+            .Bool(b) => enc.write_bool(b),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .U8 => match val {
+            .U8(x) => enc.write_u8(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .I8 => match val {
+            .I8(x) => enc.write_i8(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .U16 => match val {
+            .U16(x) => enc.write_u16(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .I16 => match val {
+            .I16(x) => enc.write_i16(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .U32 => match val {
+            .U32(x) => enc.write_u32(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .I32 => match val {
+            .I32(x) => enc.write_i32(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .U64 => match val {
+            .U64(x) => enc.write_u64(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .I64 => match val {
+            .I64(x) => enc.write_i64(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .U128 => match val {
+            .U128(x) => enc.write_u128(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .I128 => match val {
+            .I128(x) => enc.write_i128(x),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .F32 => match val {
+            .F32Bits(bits) => enc.write_f32(std.f32.from_bits(bits)),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .F64 => match val {
+            .F64Bits(bits) => enc.write_f64(std.f64.from_bits(bits)),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Char => match val {
+            .Char(cp) => enc.write_char(cp)?,
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Str => match val {
+            .Str(s) => enc.write_str(s),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Bytes => match val {
+            .Bytes(bs) => enc.write_bytes(bs.view_of()),
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Option(inner_s) => match val {
+            .OptNone => enc.write_option_none(),
+            .OptSome(inner_v) => {
+                enc.write_option_some()
+                encode_value_rec(inner_s.view(), inner_v.view(), mut enc, depth + 1u64, max_depth)?
+            },
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Result { ok, err } => match val {
+            .ResOk(ok_v) => {
+                enc.write_result_ok()
+                encode_value_rec(ok.view(), ok_v.view(), mut enc, depth + 1u64, max_depth)?
+            },
+            .ResErr(err_v) => {
+                enc.write_result_err()
+                encode_value_rec(err.view(), err_v.view(), mut enc, depth + 1u64, max_depth)?
+            },
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Array { element, len } => match val {
+            .Array(items) => {
+                if items.len() != len {
+                    fail BincodeError.ArrayLengthMismatch { required: len, found: items.len() }
+                }
+                let i: u64 = 0u64
+                while i < len {
+                    encode_value_rec(element.view(), items[i], mut enc, depth + 1u64, max_depth)?
+                    i += 1u64
+                }
+            },
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Seq(elem_s) => match val {
+            .Seq(items) => {
+                let n: u64 = items.len()
+                enc.write_seq_len(n)
+                let i: u64 = 0u64
+                while i < n {
+                    encode_value_rec(elem_s.view(), items[i], mut enc, depth + 1u64, max_depth)?
+                    i += 1u64
+                }
+            },
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Map { key, val: val_s } => match val {
+            .Map(entries) => {
+                let n: u64 = entries.len()
+                enc.write_map_len(n)
+                let i: u64 = 0u64
+                while i < n {
+                    encode_value_rec(key.view(), entries[i].key, mut enc, depth + 1u64, max_depth)?
+                    encode_value_rec(val_s.view(), entries[i].val, mut enc, depth + 1u64, max_depth)?
+                    i += 1u64
+                }
+            },
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Tuple(elem_schemas) => match val {
+            .Tuple(items) => {
+                if items.len() != elem_schemas.len() {
+                    fail BincodeError.SchemaMismatch
+                }
+                let i: u64 = 0u64
+                let n: u64 = elem_schemas.len()
+                while i < n {
+                    encode_value_rec(elem_schemas[i], items[i], mut enc, depth + 1u64, max_depth)?
+                    i += 1u64
+                }
+            },
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Struct(field_schemas) => match val {
+            .Struct(items) => {
+                if items.len() != field_schemas.len() {
+                    fail BincodeError.SchemaMismatch
+                }
+                let i: u64 = 0u64
+                let n: u64 = field_schemas.len()
+                while i < n {
+                    encode_value_rec(field_schemas[i].ty, items[i], mut enc, depth + 1u64, max_depth)?
+                    i += 1u64
+                }
+            },
+            _ => fail BincodeError.SchemaMismatch,
+        },
+        .Enum(variants) => match val {
+            .Enum { variant, fields } => {
+                let v_idx: u64 = variant.to_u64()
+                if v_idx >= variants.len() {
+                    let max_v: u32 = if variants.len() == 0u64 { 0u32 } else { (variants.len() - 1u64).to_u32() }
+                    fail BincodeError.UnexpectedVariant { found: variant, min: 0u32, max: max_v }
+                }
+                let expected_fields: [BincodeSchema] = variants[v_idx].fields.view_of()
+                if fields.len() != expected_fields.len() {
+                    fail BincodeError.SchemaMismatch
+                }
+                enc.write_variant_index(variant)
+                let i: u64 = 0u64
+                let n: u64 = expected_fields.len()
+                while i < n {
+                    encode_value_rec(expected_fields[i], fields[i], mut enc, depth + 1u64, max_depth)?
+                    i += 1u64
+                }
+            },
+            _ => fail BincodeError.SchemaMismatch,
+        },
+    }
+}
+
+priv fn decode_value_rec(
+    schema: BincodeSchema,
+    mut d: Decoder,
+    depth: u64,
+    max_depth: u64,
+) -> BincodeValue from {} fails { BincodeError } {
+    if depth > max_depth {
+        fail BincodeError.MaxDepthExceeded { max_depth }
+    }
+    match schema {
+        .Unit => .Unit,
+        .Bool => .Bool(d.read_bool()?),
+        .U8 => .U8(d.read_u8()?),
+        .I8 => .I8(d.read_i8()?),
+        .U16 => .U16(d.read_u16()?),
+        .I16 => .I16(d.read_i16()?),
+        .U32 => .U32(d.read_u32()?),
+        .I32 => .I32(d.read_i32()?),
+        .U64 => .U64(d.read_u64()?),
+        .I64 => .I64(d.read_i64()?),
+        .U128 => .U128(d.read_u128()?),
+        .I128 => .I128(d.read_i128()?),
+        .F32 => .F32Bits(d.read_f32()?.to_bits()),
+        .F64 => .F64Bits(d.read_f64()?.to_bits()),
+        .Char => .Char(d.read_char()?),
+        .Str => .Str(d.read_str()?),
+        .Bytes => .Bytes(d.read_vec_u8()?),
+        .Option(inner_s) => {
+            if d.read_option_tag()? {
+                let inner_v: BincodeValue = decode_value_rec(inner_s.view(), mut d, depth + 1u64, max_depth)?
+                .OptSome(Box.new(move inner_v))
+            } else {
+                .OptNone
+            }
+        },
+        .Result { ok, err } => {
+            if d.read_result_tag()? {
+                let v: BincodeValue = decode_value_rec(ok.view(), mut d, depth + 1u64, max_depth)?
+                .ResOk(Box.new(move v))
+            } else {
+                let v: BincodeValue = decode_value_rec(err.view(), mut d, depth + 1u64, max_depth)?
+                .ResErr(Box.new(move v))
+            }
+        },
+        .Array { element, len } => {
+            d.claim_container(len, 1u64)?
+            let rem: u64 = d.remaining()
+            let cap: u64 = if len <= rem { len } else if rem == 0u64 && len <= 256u64 { len } else { rem }
+            let out: Vec<BincodeValue> = Vec.with_capacity<BincodeValue>(cap)
+            let zst_count: u64 = 0u64
+            let i: u64 = 0u64
+            while i < len {
+                d.unclaim_bytes(1u64)
+                let before: u64 = d.pos()
+                let item: BincodeValue = decode_value_rec(element.view(), mut d, depth + 1u64, max_depth)?
+                if d.pos() == before {
+                    zst_count += 1u64
+                    if zst_count > 1_048_576u64 {
+                        fail BincodeError.LimitExceeded { limit: 1_048_576u64, attempted: zst_count }
+                    }
+                }
+                out.push(move item)
+                i += 1u64
+            }
+            .Array(move out)
+        },
+        .Seq(elem_s) => {
+            let len: u64 = d.read_seq_len()?
+            d.claim_container(len, 1u64)?
+            let rem: u64 = d.remaining()
+            let cap: u64 = if len <= rem { len } else if rem == 0u64 && len <= 256u64 { len } else { rem }
+            let out: Vec<BincodeValue> = Vec.with_capacity<BincodeValue>(cap)
+            let zst_count: u64 = 0u64
+            let i: u64 = 0u64
+            while i < len {
+                d.unclaim_bytes(1u64)
+                let before: u64 = d.pos()
+                let item: BincodeValue = decode_value_rec(elem_s.view(), mut d, depth + 1u64, max_depth)?
+                if d.pos() == before {
+                    zst_count += 1u64
+                    if zst_count > 1_048_576u64 {
+                        fail BincodeError.LimitExceeded { limit: 1_048_576u64, attempted: zst_count }
+                    }
+                }
+                out.push(move item)
+                i += 1u64
+            }
+            .Seq(move out)
+        },
+        .Map { key, val: val_s } => {
+            let len: u64 = d.read_map_len()?
+            d.claim_container(len, 2u64)?
+            let rem: u64 = d.remaining()
+            let cap: u64 = if len <= rem { len } else if rem == 0u64 && len <= 256u64 { len } else { rem }
+            let out: Vec<ValueEntry> = Vec.with_capacity<ValueEntry>(cap)
+            let zst_count: u64 = 0u64
+            let i: u64 = 0u64
+            while i < len {
+                d.unclaim_bytes(2u64)
+                let before: u64 = d.pos()
+                let k: BincodeValue = decode_value_rec(key.view(), mut d, depth + 1u64, max_depth)?
+                let v: BincodeValue = decode_value_rec(val_s.view(), mut d, depth + 1u64, max_depth)?
+                if d.pos() == before {
+                    zst_count += 1u64
+                    if zst_count > 1_048_576u64 {
+                        fail BincodeError.LimitExceeded { limit: 1_048_576u64, attempted: zst_count }
+                    }
+                }
+                out.push(ValueEntry { key: move k, val: move v })
+                i += 1u64
+            }
+            .Map(move out)
+        },
+        .Tuple(elem_schemas) => {
+            let n: u64 = elem_schemas.len()
+            let out: Vec<BincodeValue> = Vec.with_capacity<BincodeValue>(n)
+            let i: u64 = 0u64
+            while i < n {
+                out.push(decode_value_rec(elem_schemas[i], mut d, depth + 1u64, max_depth)?)
+                i += 1u64
+            }
+            .Tuple(move out)
+        },
+        .Struct(field_schemas) => {
+            let n: u64 = field_schemas.len()
+            let out: Vec<BincodeValue> = Vec.with_capacity<BincodeValue>(n)
+            let i: u64 = 0u64
+            while i < n {
+                out.push(decode_value_rec(field_schemas[i].ty, mut d, depth + 1u64, max_depth)?)
+                i += 1u64
+            }
+            .Struct(move out)
+        },
+        .Enum(variants) => {
+            let tag: u32 = d.read_variant_index()?
+            let v_idx: u64 = tag.to_u64()
+            if v_idx >= variants.len() {
+                let max_v: u32 = if variants.len() == 0u64 { 0u32 } else { (variants.len() - 1u64).to_u32() }
+                fail BincodeError.UnexpectedVariant { found: tag, min: 0u32, max: max_v }
+            }
+            let fschemas: [BincodeSchema] = variants[v_idx].fields.view_of()
+            let n: u64 = fschemas.len()
+            let out: Vec<BincodeValue> = Vec.with_capacity<BincodeValue>(n)
+            let i: u64 = 0u64
+            while i < n {
+                out.push(decode_value_rec(fschemas[i], mut d, depth + 1u64, max_depth)?)
+                i += 1u64
+            }
+            .Enum { variant: tag, fields: move out }
+        },
+    }
+}
+
+/// Encode a dynamic `BincodeValue` guided by `schema` into an owned `Vec<u8>`.
+pub fn encode_value(schema: BincodeSchema, val: BincodeValue, cfg: Config) -> Vec<u8> fails { BincodeError } {
+    encode_value_with_depth(schema, val, cfg, DEFAULT_MAX_DEPTH)?
+}
+
+/// Encode a dynamic `BincodeValue` with an explicit nesting depth limit.
+pub fn encode_value_with_depth(
+    schema: BincodeSchema,
+    val: BincodeValue,
+    cfg: Config,
+    max_depth: u64,
+) -> Vec<u8> fails { BincodeError } {
+    let enc: Encoder = Encoder.with_capacity(cfg, 128u64)
+    encode_value_rec(schema, val, mut enc, 0u64, max_depth)?
+    enc.into_vec()
+}
+
+/// Encode a dynamic `BincodeValue` guided by `schema` into a caller-provided slice `mut dst: [u8]`.
+pub fn encode_value_into_slice(
+    schema: BincodeSchema,
+    val: BincodeValue,
+    mut dst: [u8],
+    cfg: Config,
+) -> u64 fails { BincodeError } {
+    let bytes: Vec<u8> = encode_value(schema, val, cfg)?
+    let n: u64 = bytes.len()
+    if n > dst.len() {
+        fail BincodeError.UnexpectedEnd { additional: n - dst.len() }
+    }
+    if n > 0u64 {
+        let _ = std.slice.copy_bytes(mut dst[0u64..n], bytes.view_of())
+    }
+    n
+}
+
+/// Decode a dynamic `BincodeValue` guided by `schema` from `src`, returning `(value, bytes_read)`.
+pub fn decode_value(
+    schema: BincodeSchema,
+    src: [u8],
+    cfg: Config,
+) -> (BincodeValue, u64) from {} fails { BincodeError } {
+    decode_value_with_depth(schema, src, cfg, DEFAULT_MAX_DEPTH)?
+}
+
+/// Decode a dynamic `BincodeValue` with an explicit nesting depth limit.
+pub fn decode_value_with_depth(
+    schema: BincodeSchema,
+    src: [u8],
+    cfg: Config,
+    max_depth: u64,
+) -> (BincodeValue, u64) from {} fails { BincodeError } {
+    let d: Decoder = Decoder.new(src, cfg)
+    let val: BincodeValue = decode_value_rec(schema, mut d, 0u64, max_depth)?
+    (move val, d.pos())
+}
+
+/// Decode a dynamic `BincodeValue` guided by `schema`, failing `TrailingBytes` if unread bytes remain.
+pub fn decode_value_exact(
+    schema: BincodeSchema,
+    src: [u8],
+    cfg: Config,
+) -> BincodeValue from {} fails { BincodeError } {
+    let d: Decoder = Decoder.new(src, cfg)
+    let val: BincodeValue = decode_value_rec(schema, mut d, 0u64, DEFAULT_MAX_DEPTH)?
+    d.finish()?
+    val
+}

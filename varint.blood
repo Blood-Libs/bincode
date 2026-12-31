@@ -1,0 +1,628 @@
+/// Official Bincode v2 tag-prefixed varint and branchless ZigZag integer codecs.
+///
+/// Wire specification (`bincode` 2.0 `VarintEncoding`):
+/// - `0..=250`: single byte `val as u8`
+/// - `251..=65535`: `0xFB` (`251`) + 2-byte `u16` (LE or BE per `Config`)
+/// - `65536..=4294967295`: `0xFC` (`252`) + 4-byte `u32` (LE or BE)
+/// - `4294967296..=u64::MAX`: `0xFD` (`253`) + 8-byte `u64` (LE or BE)
+/// - `2^64..=u128::MAX`: `0xFE` (`254`) + 16-byte `u128` (LE or BE)
+/// - `0xFF` (`255`): reserved (rejected with `InvalidIntegerType { found: Reserved }`)
+/// - Signed integers (`i16`, `i32`, `i64`, `i128`) are ZigZag-mapped to unsigned first.
+namespace bincode
+
+pub const SINGLE_BYTE_MAX: u8 = 250u8
+pub const U16_BYTE: u8 = 251u8
+pub const U32_BYTE: u8 = 252u8
+pub const U64_BYTE: u8 = 253u8
+pub const U128_BYTE: u8 = 254u8
+
+// ---------------------------------------------------------------------------
+// Branchless ZigZag encoding & decoding
+// ---------------------------------------------------------------------------
+
+/// ZigZag-encode `i16` to `u16` (`0 -> 0`, `-1 -> 1`, `1 -> 2`, `i16::MIN -> u16::MAX`).
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i16(n: i16) -> u16 {
+    let u: u16 = n.to_u16()
+    let mask: u16 = if n < 0i16 { 0xFFFFu16 } else { 0u16 }
+    (u << 1u16) ^ mask
+}
+
+/// ZigZag-decode `u16` back to `i16`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i16(n: u16) -> i16 {
+    let mask: u16 = 0u16 - (n & 1u16)
+    ((n >> 1u16) ^ mask).to_i16()
+}
+
+/// ZigZag-encode `i32` to `u32`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i32(n: i32) -> u32 {
+    let u: u32 = n.to_u32()
+    let mask: u32 = if n < 0i32 { 0xFFFF_FFFFu32 } else { 0u32 }
+    (u << 1u32) ^ mask
+}
+
+/// ZigZag-decode `u32` back to `i32`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i32(n: u32) -> i32 {
+    let mask: u32 = 0u32 - (n & 1u32)
+    ((n >> 1u32) ^ mask).to_i32()
+}
+
+/// ZigZag-encode `i64` to `u64`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i64(n: i64) -> u64 {
+    let u: u64 = n.to_u64()
+    let mask: u64 = if n < 0i64 { std.u64.MAX } else { 0u64 }
+    (u << 1u64) ^ mask
+}
+
+/// ZigZag-decode `u64` back to `i64`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i64(n: u64) -> i64 {
+    let mask: u64 = 0u64 - (n & 1u64)
+    ((n >> 1u64) ^ mask).to_i64()
+}
+
+/// ZigZag-encode `I128` to `U128`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i128(n: I128) -> U128 {
+    let mask: u64 = if (n.hi >> 63u64) != 0u64 { std.u64.MAX } else { 0u64 }
+    let lo_shl: u64 = n.lo << 1u64
+    let hi_shl: u64 = (n.hi << 1u64) | (n.lo >> 63u64)
+    U128 { lo: lo_shl ^ mask, hi: hi_shl ^ mask }
+}
+
+/// ZigZag-decode `U128` back to `I128`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i128(n: U128) -> I128 {
+    let mask: u64 = 0u64 - (n.lo & 1u64)
+    let lo_shr: u64 = (n.lo >> 1u64) | (n.hi << 63u64)
+    let hi_shr: u64 = n.hi >> 1u64
+    I128 { lo: lo_shr ^ mask, hi: hi_shr ^ mask }
+}
+
+// ---------------------------------------------------------------------------
+// O(1) canonical varint byte lengths
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn varint_len_u16(v: u16) -> u64 {
+    if v <= 250u16 { 1u64 } else { 3u64 }
+}
+
+@inline(always)
+pub fn varint_len_u32(v: u32) -> u64 {
+    if v <= 250u32 { 1u64 } else if v <= 0xFFFFu32 { 3u64 } else { 5u64 }
+}
+
+@inline(always)
+pub fn varint_len_u64(v: u64) -> u64 {
+    if v <= 250u64 {
+        1u64
+    } else if v <= 0xFFFFu64 {
+        3u64
+    } else if v <= 0xFFFF_FFFFu64 {
+        5u64
+    } else {
+        9u64
+    }
+}
+
+@inline(always)
+pub fn varint_len_u128(v: U128) -> u64 {
+    if v.hi == 0u64 { varint_len_u64(v.lo) } else { 17u64 }
+}
+
+@inline(always) pub fn varint_len_i16(v: i16) -> u64 { varint_len_u16(zigzag_encode_i16(v)) }
+@inline(always) pub fn varint_len_i32(v: i32) -> u64 { varint_len_u32(zigzag_encode_i32(v)) }
+@inline(always) pub fn varint_len_i64(v: i64) -> u64 { varint_len_u64(zigzag_encode_i64(v)) }
+@inline(always) pub fn varint_len_i128(v: I128) -> u64 { varint_len_u128(zigzag_encode_i128(v)) }
+
+// ---------------------------------------------------------------------------
+// Direct `std.bytes.Bytes` pushers (1-byte fast path + single-check u24/word stores)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+pub fn push_varint_u16_le(mut dst: std.bytes.Bytes, v: u16) {
+    if v <= 250u16 {
+        dst.push_byte(v.to_u8())
+    } else {
+        dst.push_u24_le(251u32 | (v.to_u32() << 8u32))
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn push_varint_u16_be(mut dst: std.bytes.Bytes, v: u16) {
+    if v <= 250u16 {
+        dst.push_byte(v.to_u8())
+    } else {
+        dst.push_u24_be((251u32 << 16u32) | v.to_u32())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn push_varint_u32_le(mut dst: std.bytes.Bytes, v: u32) {
+    if v <= 250u32 {
+        dst.push_byte(v.to_u8())
+    } else if v <= 0xFFFFu32 {
+        dst.push_u24_le(251u32 | (v << 8u32))
+    } else {
+        dst.push_byte(U32_BYTE)
+        dst.push_u32_le(v)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn push_varint_u32_be(mut dst: std.bytes.Bytes, v: u32) {
+    if v <= 250u32 {
+        dst.push_byte(v.to_u8())
+    } else if v <= 0xFFFFu32 {
+        dst.push_u24_be((251u32 << 16u32) | v)
+    } else {
+        dst.push_byte(U32_BYTE)
+        dst.push_u32_be(v)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn push_varint_u64_le(mut dst: std.bytes.Bytes, v: u64) {
+    if v <= 250u64 {
+        dst.push_byte(v.to_u8())
+    } else if v <= 0xFFFFu64 {
+        dst.push_u24_le(251u32 | (v.to_u32() << 8u32))
+    } else if v <= 0xFFFF_FFFFu64 {
+        dst.push_byte(U32_BYTE)
+        dst.push_u32_le(v.to_u32())
+    } else {
+        dst.push_byte(U64_BYTE)
+        dst.push_u64_le(v)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn push_varint_u64_be(mut dst: std.bytes.Bytes, v: u64) {
+    if v <= 250u64 {
+        dst.push_byte(v.to_u8())
+    } else if v <= 0xFFFFu64 {
+        dst.push_u24_be((251u32 << 16u32) | v.to_u32())
+    } else if v <= 0xFFFF_FFFFu64 {
+        dst.push_byte(U32_BYTE)
+        dst.push_u32_be(v.to_u32())
+    } else {
+        dst.push_byte(U64_BYTE)
+        dst.push_u64_be(v)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn push_varint_u128_le(mut dst: std.bytes.Bytes, v: U128) {
+    if v.hi == 0u64 {
+        push_varint_u64_le(mut dst, v.lo)
+    } else {
+        dst.push_byte(U128_BYTE)
+        dst.push_u64_le(v.lo)
+        dst.push_u64_le(v.hi)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn push_varint_u128_be(mut dst: std.bytes.Bytes, v: U128) {
+    if v.hi == 0u64 {
+        push_varint_u64_be(mut dst, v.lo)
+    } else {
+        dst.push_byte(U128_BYTE)
+        dst.push_u64_be(v.hi)
+        dst.push_u64_be(v.lo)
+    }
+}
+
+@inline(always)
+pub fn push_varint_u16(mut dst: std.bytes.Bytes, endian: Endian, v: u16) {
+    match endian {
+        .Little => push_varint_u16_le(mut dst, v),
+        .Big => push_varint_u16_be(mut dst, v),
+    }
+}
+
+@inline(always)
+pub fn push_varint_u32(mut dst: std.bytes.Bytes, endian: Endian, v: u32) {
+    match endian {
+        .Little => push_varint_u32_le(mut dst, v),
+        .Big => push_varint_u32_be(mut dst, v),
+    }
+}
+
+@inline(always)
+pub fn push_varint_u64(mut dst: std.bytes.Bytes, endian: Endian, v: u64) {
+    match endian {
+        .Little => push_varint_u64_le(mut dst, v),
+        .Big => push_varint_u64_be(mut dst, v),
+    }
+}
+
+@inline(always)
+pub fn push_varint_u128(mut dst: std.bytes.Bytes, endian: Endian, v: U128) {
+    match endian {
+        .Little => push_varint_u128_le(mut dst, v),
+        .Big => push_varint_u128_be(mut dst, v),
+    }
+}
+
+@inline(always) pub fn push_varint_i16(mut dst: std.bytes.Bytes, endian: Endian, v: i16) { push_varint_u16(mut dst, endian, zigzag_encode_i16(v)) }
+@inline(always) pub fn push_varint_i32(mut dst: std.bytes.Bytes, endian: Endian, v: i32) { push_varint_u32(mut dst, endian, zigzag_encode_i32(v)) }
+@inline(always) pub fn push_varint_i64(mut dst: std.bytes.Bytes, endian: Endian, v: i64) { push_varint_u64(mut dst, endian, zigzag_encode_i64(v)) }
+@inline(always) pub fn push_varint_i128(mut dst: std.bytes.Bytes, endian: Endian, v: I128) { push_varint_u128(mut dst, endian, zigzag_encode_i128(v)) }
+
+// ---------------------------------------------------------------------------
+// Direct `[u8]` slice varint writers (0 heap allocations, single bounds check)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+pub fn write_varint_u16_at(mut dst: [u8], at: u64, v: u16, big_endian: bool) -> u64 fails { BincodeError } {
+    let n: u64 = dst.len()
+    if v <= 250u16 {
+        if at >= n { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+        dst[at] = v.to_u8()
+        return 1u64
+    }
+    if n < 3u64 || at > n - 3u64 {
+        let rem: u64 = if at >= n { 0u64 } else { n - at }
+        fail BincodeError.UnexpectedEnd { additional: 3u64 - rem }
+    }
+    dst[at] = U16_BYTE
+    if big_endian {
+        std.bytes.store_u16_be_slice(mut dst, at + 1u64, v)
+    } else {
+        std.bytes.store_u16_le_slice(mut dst, at + 1u64, v)
+    }
+    3u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_varint_u32_at(mut dst: [u8], at: u64, v: u32, big_endian: bool) -> u64 fails { BincodeError } {
+    let n: u64 = dst.len()
+    if v <= 250u32 {
+        if at >= n { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+        dst[at] = v.to_u8()
+        return 1u64
+    }
+    if v <= 0xFFFFu32 {
+        if n < 3u64 || at > n - 3u64 {
+            let rem: u64 = if at >= n { 0u64 } else { n - at }
+            fail BincodeError.UnexpectedEnd { additional: 3u64 - rem }
+        }
+        dst[at] = U16_BYTE
+        if big_endian {
+            std.bytes.store_u16_be_slice(mut dst, at + 1u64, v.to_u16())
+        } else {
+            std.bytes.store_u16_le_slice(mut dst, at + 1u64, v.to_u16())
+        }
+        return 3u64
+    }
+    if n < 5u64 || at > n - 5u64 {
+        let rem: u64 = if at >= n { 0u64 } else { n - at }
+        fail BincodeError.UnexpectedEnd { additional: 5u64 - rem }
+    }
+    dst[at] = U32_BYTE
+    if big_endian {
+        std.bytes.store_u32_be_slice(mut dst, at + 1u64, v)
+    } else {
+        std.bytes.store_u32_le_slice(mut dst, at + 1u64, v)
+    }
+    5u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_varint_u64_at(mut dst: [u8], at: u64, v: u64, big_endian: bool) -> u64 fails { BincodeError } {
+    let n: u64 = dst.len()
+    if v <= 250u64 {
+        if at >= n { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+        dst[at] = v.to_u8()
+        return 1u64
+    }
+    if v <= 0xFFFFu64 {
+        if n < 3u64 || at > n - 3u64 {
+            let rem: u64 = if at >= n { 0u64 } else { n - at }
+            fail BincodeError.UnexpectedEnd { additional: 3u64 - rem }
+        }
+        dst[at] = U16_BYTE
+        if big_endian {
+            std.bytes.store_u16_be_slice(mut dst, at + 1u64, v.to_u16())
+        } else {
+            std.bytes.store_u16_le_slice(mut dst, at + 1u64, v.to_u16())
+        }
+        return 3u64
+    }
+    if v <= 0xFFFF_FFFFu64 {
+        if n < 5u64 || at > n - 5u64 {
+            let rem: u64 = if at >= n { 0u64 } else { n - at }
+            fail BincodeError.UnexpectedEnd { additional: 5u64 - rem }
+        }
+        dst[at] = U32_BYTE
+        if big_endian {
+            std.bytes.store_u32_be_slice(mut dst, at + 1u64, v.to_u32())
+        } else {
+            std.bytes.store_u32_le_slice(mut dst, at + 1u64, v.to_u32())
+        }
+        return 5u64
+    }
+    if n < 9u64 || at > n - 9u64 {
+        let rem: u64 = if at >= n { 0u64 } else { n - at }
+        fail BincodeError.UnexpectedEnd { additional: 9u64 - rem }
+    }
+    dst[at] = U64_BYTE
+    if big_endian {
+        std.bytes.store_u64_be_slice(mut dst, at + 1u64, v)
+    } else {
+        std.bytes.store_u64_le_slice(mut dst, at + 1u64, v)
+    }
+    9u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn write_varint_u128_at(mut dst: [u8], at: u64, v: U128, big_endian: bool) -> u64 fails { BincodeError } {
+    if v.hi == 0u64 {
+        return write_varint_u64_at(mut dst, at, v.lo, big_endian)?
+    }
+    let n: u64 = dst.len()
+    if n < 17u64 || at > n - 17u64 {
+        let rem: u64 = if at >= n { 0u64 } else { n - at }
+        fail BincodeError.UnexpectedEnd { additional: 17u64 - rem }
+    }
+    dst[at] = U128_BYTE
+    if big_endian {
+        std.bytes.store_u64_be_slice(mut dst, at + 1u64, v.hi)
+        std.bytes.store_u64_be_slice(mut dst, at + 9u64, v.lo)
+    } else {
+        std.bytes.store_u64_le_slice(mut dst, at + 1u64, v.lo)
+        std.bytes.store_u64_le_slice(mut dst, at + 9u64, v.hi)
+    }
+    17u64
+}
+
+// ---------------------------------------------------------------------------
+// Direct `[u8]` slice varint decoders (1-byte fast path at every offset)
+// ---------------------------------------------------------------------------
+
+@cold
+priv fn bad_varint_tag(expected: IntegerType, tag: u8) -> BincodeError {
+    let found: IntegerType = if tag == U16_BYTE {
+        .U16
+    } else if tag == U32_BYTE {
+        .U32
+    } else if tag == U64_BYTE {
+        .U64
+    } else if tag == U128_BYTE {
+        .U128
+    } else {
+        .Reserved
+    }
+    .InvalidIntegerType { expected, found }
+}
+
+/// Decode a Bincode v2 `varint(u16)` from `src[at..]`, returning `(value, bytes_consumed)`.
+@inline(always)
+@overflow(wrap)
+pub fn decode_varint_u16_at(src: [u8], at: u64, big_endian: bool) -> (u16, u64) fails { BincodeError } {
+    let n: u64 = src.len()
+    if at >= n { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+    let b0: u8 = src[at]
+    if b0 <= SINGLE_BYTE_MAX {
+        return (b0.to_u16(), 1u64)
+    }
+    if b0 == U16_BYTE {
+        if n < 3u64 || at > n - 3u64 {
+            fail BincodeError.UnexpectedEnd { additional: 3u64 - (n - at) }
+        }
+        let v: u16 = if big_endian {
+            std.bytes.load_u16_be(src, at + 1u64)
+        } else {
+            std.bytes.load_u16_le(src, at + 1u64)
+        }
+        return (v, 3u64)
+    }
+    fail bad_varint_tag(.U16, b0)
+}
+
+/// Decode a Bincode v2 `varint(u32)` from `src[at..]`, returning `(value, bytes_consumed)`.
+@inline(always)
+@overflow(wrap)
+pub fn decode_varint_u32_at(src: [u8], at: u64, big_endian: bool) -> (u32, u64) fails { BincodeError } {
+    let n: u64 = src.len()
+    if at >= n { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+    let b0: u8 = src[at]
+    if b0 <= SINGLE_BYTE_MAX {
+        return (b0.to_u32(), 1u64)
+    }
+    if b0 == U16_BYTE {
+        if n < 3u64 || at > n - 3u64 {
+            fail BincodeError.UnexpectedEnd { additional: 3u64 - (n - at) }
+        }
+        let v: u32 = if big_endian {
+            std.bytes.load_u16_be(src, at + 1u64).to_u32()
+        } else {
+            std.bytes.load_u16_le(src, at + 1u64).to_u32()
+        }
+        return (v, 3u64)
+    }
+    if b0 == U32_BYTE {
+        if n < 5u64 || at > n - 5u64 {
+            fail BincodeError.UnexpectedEnd { additional: 5u64 - (n - at) }
+        }
+        let v: u32 = if big_endian {
+            std.bytes.load_u32_be(src, at + 1u64)
+        } else {
+            std.bytes.load_u32_le(src, at + 1u64)
+        }
+        return (v, 5u64)
+    }
+    fail bad_varint_tag(.U32, b0)
+}
+
+/// Decode a Bincode v2 `varint(u64)` from `src[at..]`, returning `(value, bytes_consumed)`.
+@inline(always)
+@overflow(wrap)
+pub fn decode_varint_u64_at(src: [u8], at: u64, big_endian: bool) -> (u64, u64) fails { BincodeError } {
+    let n: u64 = src.len()
+    if at >= n { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+    let b0: u8 = src[at]
+    if b0 <= SINGLE_BYTE_MAX {
+        return (b0.to_u64(), 1u64)
+    }
+    if b0 == U16_BYTE {
+        if n < 3u64 || at > n - 3u64 {
+            fail BincodeError.UnexpectedEnd { additional: 3u64 - (n - at) }
+        }
+        let v: u64 = if big_endian {
+            std.bytes.load_u16_be(src, at + 1u64).to_u64()
+        } else {
+            std.bytes.load_u16_le(src, at + 1u64).to_u64()
+        }
+        return (v, 3u64)
+    }
+    if b0 == U32_BYTE {
+        if n < 5u64 || at > n - 5u64 {
+            fail BincodeError.UnexpectedEnd { additional: 5u64 - (n - at) }
+        }
+        let v: u64 = if big_endian {
+            std.bytes.load_u32_be(src, at + 1u64).to_u64()
+        } else {
+            std.bytes.load_u32_le(src, at + 1u64).to_u64()
+        }
+        return (v, 5u64)
+    }
+    if b0 == U64_BYTE {
+        if n < 9u64 || at > n - 9u64 {
+            fail BincodeError.UnexpectedEnd { additional: 9u64 - (n - at) }
+        }
+        let v: u64 = if big_endian {
+            std.bytes.load_u64_be(src, at + 1u64)
+        } else {
+            std.bytes.load_u64_le(src, at + 1u64)
+        }
+        return (v, 9u64)
+    }
+    fail bad_varint_tag(.U64, b0)
+}
+
+/// Decode a Bincode v2 `varint(u128)` from `src[at..]`, returning `(value, bytes_consumed)`.
+@inline(always)
+@overflow(wrap)
+pub fn decode_varint_u128_at(src: [u8], at: u64, big_endian: bool) -> (U128, u64) fails { BincodeError } {
+    let n: u64 = src.len()
+    if at >= n { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+    let b0: u8 = src[at]
+    if b0 <= SINGLE_BYTE_MAX {
+        return (U128 { lo: b0.to_u64(), hi: 0u64 }, 1u64)
+    }
+    if b0 == U16_BYTE {
+        if n < 3u64 || at > n - 3u64 {
+            fail BincodeError.UnexpectedEnd { additional: 3u64 - (n - at) }
+        }
+        let v: u64 = if big_endian {
+            std.bytes.load_u16_be(src, at + 1u64).to_u64()
+        } else {
+            std.bytes.load_u16_le(src, at + 1u64).to_u64()
+        }
+        return (U128 { lo: v, hi: 0u64 }, 3u64)
+    }
+    if b0 == U32_BYTE {
+        if n < 5u64 || at > n - 5u64 {
+            fail BincodeError.UnexpectedEnd { additional: 5u64 - (n - at) }
+        }
+        let v: u64 = if big_endian {
+            std.bytes.load_u32_be(src, at + 1u64).to_u64()
+        } else {
+            std.bytes.load_u32_le(src, at + 1u64).to_u64()
+        }
+        return (U128 { lo: v, hi: 0u64 }, 5u64)
+    }
+    if b0 == U64_BYTE {
+        if n < 9u64 || at > n - 9u64 {
+            fail BincodeError.UnexpectedEnd { additional: 9u64 - (n - at) }
+        }
+        let v: u64 = if big_endian {
+            std.bytes.load_u64_be(src, at + 1u64)
+        } else {
+            std.bytes.load_u64_le(src, at + 1u64)
+        }
+        return (U128 { lo: v, hi: 0u64 }, 9u64)
+    }
+    if b0 == U128_BYTE {
+        if n < 17u64 || at > n - 17u64 {
+            fail BincodeError.UnexpectedEnd { additional: 17u64 - (n - at) }
+        }
+        if big_endian {
+            let hi: u64 = std.bytes.load_u64_be(src, at + 1u64)
+            let lo: u64 = std.bytes.load_u64_be(src, at + 9u64)
+            return (U128 { lo, hi }, 17u64)
+        } else {
+            let lo: u64 = std.bytes.load_u64_le(src, at + 1u64)
+            let hi: u64 = std.bytes.load_u64_le(src, at + 9u64)
+            return (U128 { lo, hi }, 17u64)
+        }
+    }
+    fail bad_varint_tag(.U128, b0)
+}
+
+@inline(always)
+pub fn decode_varint_i16_at(src: [u8], at: u64, big_endian: bool) -> (i16, u64) fails { BincodeError } {
+    let (u, used) = try {
+        decode_varint_u16_at(src, at, big_endian)?
+    } catch {
+        e => fail e.into_signed_int_err()
+    }
+    (zigzag_decode_i16(u), used)
+}
+
+@inline(always)
+pub fn decode_varint_i32_at(src: [u8], at: u64, big_endian: bool) -> (i32, u64) fails { BincodeError } {
+    let (u, used) = try {
+        decode_varint_u32_at(src, at, big_endian)?
+    } catch {
+        e => fail e.into_signed_int_err()
+    }
+    (zigzag_decode_i32(u), used)
+}
+
+@inline(always)
+pub fn decode_varint_i64_at(src: [u8], at: u64, big_endian: bool) -> (i64, u64) fails { BincodeError } {
+    let (u, used) = try {
+        decode_varint_u64_at(src, at, big_endian)?
+    } catch {
+        e => fail e.into_signed_int_err()
+    }
+    (zigzag_decode_i64(u), used)
+}
+
+@inline(always)
+pub fn decode_varint_i128_at(src: [u8], at: u64, big_endian: bool) -> (I128, u64) fails { BincodeError } {
+    let (u, used) = try {
+        decode_varint_u128_at(src, at, big_endian)?
+    } catch {
+        e => fail e.into_signed_int_err()
+    }
+    (zigzag_decode_i128(u), used)
+}

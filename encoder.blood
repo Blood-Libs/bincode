@@ -1,0 +1,1079 @@
+/// High-throughput Bincode encoders:
+/// - `Encoder`: single-pass direct-to-`Bytes` writer with zero temporary allocations and buffer reuse.
+/// - `SliceEncoder`: `@derive(Copy)` true zero-allocation writer directly into a caller `mut [u8]`
+///   using unaligned word stores (`store_u{16,32,64}_{le,be}_slice`) and SIMD `copy_bytes`.
+/// - `SizeWriter`: `@derive(Copy)` zero-allocation wire-length calculator (`bincode::enc::write::SizeWriter`).
+namespace bincode
+
+// ---------------------------------------------------------------------------
+// Encoder — single-pass `std.bytes.Bytes` encoder
+// ---------------------------------------------------------------------------
+
+/// Bincode wire-format encoder backed by a reusable `std.bytes.Bytes` buffer.
+pub struct Encoder {
+    priv buf: std.bytes.Bytes
+    priv flags: u8
+    priv limit_val: u64
+}
+
+/// Create an empty `Encoder` with the given `Config`.
+@inline(always)
+pub fn Encoder.new(cfg: Config) -> Encoder {
+    Encoder {
+        buf: std.bytes.Bytes.new(),
+        flags: config_flags(cfg),
+        limit_val: config_limit_val(cfg),
+    }
+}
+
+/// Create an `Encoder` pre-allocated with `cap` bytes.
+@inline(always)
+pub fn Encoder.with_capacity(cfg: Config, cap: u64) -> Encoder {
+    Encoder {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        flags: config_flags(cfg),
+        limit_val: config_limit_val(cfg),
+    }
+}
+
+/// Create an `Encoder` with `Config.standard()` (LE + Varint + NoLimit).
+@inline(always)
+pub fn Encoder.standard() -> Encoder {
+    Encoder.new(Config.standard())
+}
+
+/// Create an `Encoder` with `Config.legacy()` (LE + Fixint + NoLimit).
+@inline(always)
+pub fn Encoder.legacy() -> Encoder {
+    Encoder.new(Config.legacy())
+}
+
+/// Current number of encoded bytes written.
+@inline(always)
+pub fn Encoder.len(e: Encoder) -> u64 { e.buf.len() }
+
+/// True if no bytes have been written.
+@inline(always)
+pub fn Encoder.is_empty(e: Encoder) -> bool { e.buf.is_empty() }
+
+/// Active configuration of this encoder.
+@inline(always)
+pub fn Encoder.config(e: Encoder) -> Config { flags_to_config(e.flags, e.limit_val) }
+
+/// Reserve capacity for at least `additional` more bytes.
+@inline(always)
+pub fn Encoder.reserve(mut e: Encoder, additional: u64) {
+    e.buf.reserve(additional)
+}
+
+/// Clear written bytes while keeping the allocated buffer for zero-alloc reuse.
+@inline(always)
+pub fn Encoder.clear(mut e: Encoder) {
+    e.buf.clear()
+}
+
+/// Borrow the encoded bytes without copying.
+@inline(always)
+pub fn Encoder.as_bytes(e: Encoder) -> [u8] {
+    e.buf.view_of()
+}
+
+/// Consume the encoder and return its bytes as an owned `Vec<u8>` without copying.
+@inline(always)
+pub fn Encoder.into_vec(move e: Encoder) -> Vec<u8> {
+    match move e {
+        Encoder { buf, .. } => buf.into_vec(),
+    }
+}
+
+/// Consume the encoder and return its underlying `std.bytes.Bytes` without copying.
+@inline(always)
+pub fn Encoder.into_bytes(move e: Encoder) -> std.bytes.Bytes {
+    match move e {
+        Encoder { buf, .. } => buf,
+    }
+}
+
+// --- Primitive writers ---
+
+@inline(always)
+pub fn Encoder.write_unit(mut _e: Encoder) {}
+
+@inline(always)
+pub fn Encoder.write_bool(mut e: Encoder, v: bool) {
+    e.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+@inline(always)
+pub fn Encoder.write_u8(mut e: Encoder, v: u8) {
+    e.buf.push_byte(v)
+}
+
+@inline(always)
+pub fn Encoder.write_i8(mut e: Encoder, v: i8) {
+    e.buf.push_byte(v.to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_u16(mut e: Encoder, v: u16) {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            push_varint_u16_le(mut e.buf, v)
+        } else {
+            push_varint_u16_be(mut e.buf, v)
+        }
+    } else if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u16_le(v)
+    } else {
+        e.buf.push_u16_be(v)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_u32(mut e: Encoder, v: u32) {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            push_varint_u32_le(mut e.buf, v)
+        } else {
+            push_varint_u32_be(mut e.buf, v)
+        }
+    } else if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u32_le(v)
+    } else {
+        e.buf.push_u32_be(v)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_u64(mut e: Encoder, v: u64) {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            push_varint_u64_le(mut e.buf, v)
+        } else {
+            push_varint_u64_be(mut e.buf, v)
+        }
+    } else if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u64_le(v)
+    } else {
+        e.buf.push_u64_be(v)
+    }
+}
+
+@inline(always)
+pub fn Encoder.write_usize(mut e: Encoder, v: u64) {
+    e.write_u64(v)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_u128(mut e: Encoder, v: U128) {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            push_varint_u128_le(mut e.buf, v)
+        } else {
+            push_varint_u128_be(mut e.buf, v)
+        }
+    } else if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u64_le(v.lo)
+        e.buf.push_u64_le(v.hi)
+    } else {
+        e.buf.push_u64_be(v.hi)
+        e.buf.push_u64_be(v.lo)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_i16(mut e: Encoder, v: i16) {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        let z: u16 = zigzag_encode_i16(v)
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            push_varint_u16_le(mut e.buf, z)
+        } else {
+            push_varint_u16_be(mut e.buf, z)
+        }
+    } else if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u16_le(v.to_u16())
+    } else {
+        e.buf.push_u16_be(v.to_u16())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_i32(mut e: Encoder, v: i32) {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        let z: u32 = zigzag_encode_i32(v)
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            push_varint_u32_le(mut e.buf, z)
+        } else {
+            push_varint_u32_be(mut e.buf, z)
+        }
+    } else if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u32_le(v.to_u32())
+    } else {
+        e.buf.push_u32_be(v.to_u32())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_i64(mut e: Encoder, v: i64) {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        let z: u64 = zigzag_encode_i64(v)
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            push_varint_u64_le(mut e.buf, z)
+        } else {
+            push_varint_u64_be(mut e.buf, z)
+        }
+    } else if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u64_le(v.to_u64())
+    } else {
+        e.buf.push_u64_be(v.to_u64())
+    }
+}
+
+@inline(always)
+pub fn Encoder.write_isize(mut e: Encoder, v: i64) {
+    e.write_i64(v)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_i128(mut e: Encoder, v: I128) {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        let z: U128 = zigzag_encode_i128(v)
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            push_varint_u128_le(mut e.buf, z)
+        } else {
+            push_varint_u128_be(mut e.buf, z)
+        }
+    } else if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u64_le(v.lo)
+        e.buf.push_u64_le(v.hi)
+    } else {
+        e.buf.push_u64_be(v.hi)
+        e.buf.push_u64_be(v.lo)
+    }
+}
+
+/// Write `f32` as 4 IEEE 754 bytes in configured endianness (preserving exact NaN/subnormal bits).
+@inline(always)
+pub fn Encoder.write_f32(mut e: Encoder, v: f32) {
+    let bits: u32 = v.to_bits()
+    if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u32_le(bits)
+    } else {
+        e.buf.push_u32_be(bits)
+    }
+}
+
+/// Write `f64` as 8 IEEE 754 bytes in configured endianness (preserving exact NaN/subnormal bits).
+@inline(always)
+pub fn Encoder.write_f64(mut e: Encoder, v: f64) {
+    let bits: u64 = v.to_bits()
+    if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        e.buf.push_u64_le(bits)
+    } else {
+        e.buf.push_u64_be(bits)
+    }
+}
+
+/// Write a Unicode scalar value (`u32`) per Bincode v2 specification: raw 1..=4 UTF-8 bytes
+/// with NO length prefix. Rejects UTF-16 surrogates (`0xD800..=0xDFFF`) and `> 0x10FFFF`.
+@inline(always)
+@overflow(wrap)
+pub fn Encoder.write_char(mut e: Encoder, codepoint: u32) fails { BincodeError } {
+    if codepoint < 0x80u32 {
+        e.buf.push_byte(codepoint.to_u8())
+        return
+    }
+    if codepoint < 0x800u32 {
+        let b0: u16 = ((codepoint >> 6u32) & 0x1Fu32).to_u16() | 0xC0u16
+        let b1: u16 = (codepoint & 0x3Fu32).to_u16() | 0x80u16
+        e.buf.push_u16_le(b0 | (b1 << 8u16))
+        return
+    }
+    if codepoint < 0x10000u32 {
+        if codepoint >= 0xD800u32 && codepoint <= 0xDFFFu32 {
+            fail BincodeError.InvalidCharEncoding { at: e.buf.len() }
+        }
+        let b0: u32 = ((codepoint >> 12u32) & 0x0Fu32) | 0xE0u32
+        let b1: u32 = ((codepoint >> 6u32) & 0x3Fu32) | 0x80u32
+        let b2: u32 = (codepoint & 0x3Fu32) | 0x80u32
+        e.buf.push_u24_le(b0 | (b1 << 8u32) | (b2 << 16u32))
+        return
+    }
+    if codepoint <= 0x10_FFFFu32 {
+        let b0: u32 = ((codepoint >> 18u32) & 0x07u32) | 0xF0u32
+        let b1: u32 = ((codepoint >> 12u32) & 0x3Fu32) | 0x80u32
+        let b2: u32 = ((codepoint >> 6u32) & 0x3Fu32) | 0x80u32
+        let b3: u32 = (codepoint & 0x3Fu32) | 0x80u32
+        e.buf.push_u32_le(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+        return
+    }
+    fail BincodeError.InvalidCharEncoding { at: e.buf.len() }
+}
+
+/// Write a UTF-8 `str`: length (`u64` via configured `IntEncoding`) + raw UTF-8 bytes.
+@inline(always)
+pub fn Encoder.write_str(mut e: Encoder, v: str) {
+    let n: u64 = v.len()
+    e.write_u64(n)
+    if n > 0u64 {
+        e.buf.push_str(v)
+    }
+}
+
+/// Write a byte slice `[u8]`: length (`u64` via configured `IntEncoding`) + raw bytes.
+@inline(always)
+pub fn Encoder.write_bytes(mut e: Encoder, v: [u8]) {
+    let n: u64 = v.len()
+    e.write_u64(n)
+    if n > 0u64 {
+        e.buf.push_bytes(v)
+    }
+}
+
+/// Write raw bytes without a length prefix (for fixed-length `[u8; N]` arrays).
+@inline(always)
+pub fn Encoder.write_raw(mut e: Encoder, v: [u8]) {
+    if v.len() > 0u64 {
+        e.buf.push_bytes(v)
+    }
+}
+
+/// Write `Option.None` tag (`0x00`, always 1 byte even under `Fixint`).
+@inline(always)
+pub fn Encoder.write_option_none(mut e: Encoder) {
+    e.buf.push_byte(0u8)
+}
+
+/// Write `Option.Some` tag (`0x01`, always 1 byte even under `Fixint`).
+@inline(always)
+pub fn Encoder.write_option_some(mut e: Encoder) {
+    e.buf.push_byte(1u8)
+}
+
+/// Write `Result.Ok` discriminant (`0u32` via configured `IntEncoding`).
+@inline(always)
+pub fn Encoder.write_result_ok(mut e: Encoder) {
+    e.write_u32(0u32)
+}
+
+/// Write `Result.Err` discriminant (`1u32` via configured `IntEncoding`).
+@inline(always)
+pub fn Encoder.write_result_err(mut e: Encoder) {
+    e.write_u32(1u32)
+}
+
+/// Write an enum variant discriminant (`u32` via configured `IntEncoding`).
+@inline(always)
+pub fn Encoder.write_variant_index(mut e: Encoder, idx: u32) {
+    e.write_u32(idx)
+}
+
+/// Write a sequence/slice length prefix (`u64` via configured `IntEncoding`).
+@inline(always)
+pub fn Encoder.write_seq_len(mut e: Encoder, len: u64) {
+    e.write_u64(len)
+}
+
+/// Write a map entry count prefix (`u64` via configured `IntEncoding`).
+@inline(always)
+pub fn Encoder.write_map_len(mut e: Encoder, len: u64) {
+    e.write_u64(len)
+}
+
+/// Write a Bincode `Duration` (`secs: u64`, `nanos: u32`).
+@inline(always)
+pub fn Encoder.write_duration(mut e: Encoder, secs: u64, nanos: u32) {
+    e.write_u64(secs)
+    e.write_u32(nanos)
+}
+
+// --- Bulk typed slice writers (single upfront reserve) ---
+
+@inline
+@overflow(wrap)
+pub fn Encoder.write_i32_slice(mut e: Encoder, xs: [i32]) {
+    let n: u64 = xs.len()
+    e.write_u64(n)
+    if n == 0u64 { return }
+    if (e.flags & CFG_FIXINT) != 0u8 {
+        e.buf.reserve(n * 4u64)
+        let i: u64 = 0u64
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            while i < n {
+                e.buf.push_u32_le(xs[i].to_u32())
+                i += 1u64
+            }
+        } else {
+            while i < n {
+                e.buf.push_u32_be(xs[i].to_u32())
+                i += 1u64
+            }
+        }
+    } else {
+        e.buf.reserve(n)
+        let i: u64 = 0u64
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            while i < n {
+                push_varint_u32_le(mut e.buf, zigzag_encode_i32(xs[i]))
+                i += 1u64
+            }
+        } else {
+            while i < n {
+                push_varint_u32_be(mut e.buf, zigzag_encode_i32(xs[i]))
+                i += 1u64
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Encoder.write_u32_slice(mut e: Encoder, xs: [u32]) {
+    let n: u64 = xs.len()
+    e.write_u64(n)
+    if n == 0u64 { return }
+    if (e.flags & CFG_FIXINT) != 0u8 {
+        e.buf.reserve(n * 4u64)
+        let i: u64 = 0u64
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            while i < n {
+                e.buf.push_u32_le(xs[i])
+                i += 1u64
+            }
+        } else {
+            while i < n {
+                e.buf.push_u32_be(xs[i])
+                i += 1u64
+            }
+        }
+    } else {
+        e.buf.reserve(n)
+        let i: u64 = 0u64
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            while i < n {
+                push_varint_u32_le(mut e.buf, xs[i])
+                i += 1u64
+            }
+        } else {
+            while i < n {
+                push_varint_u32_be(mut e.buf, xs[i])
+                i += 1u64
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Encoder.write_i64_slice(mut e: Encoder, xs: [i64]) {
+    let n: u64 = xs.len()
+    e.write_u64(n)
+    if n == 0u64 { return }
+    if (e.flags & CFG_FIXINT) != 0u8 {
+        e.buf.reserve(n * 8u64)
+        let i: u64 = 0u64
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            while i < n {
+                e.buf.push_u64_le(xs[i].to_u64())
+                i += 1u64
+            }
+        } else {
+            while i < n {
+                e.buf.push_u64_be(xs[i].to_u64())
+                i += 1u64
+            }
+        }
+    } else {
+        e.buf.reserve(n)
+        let i: u64 = 0u64
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            while i < n {
+                push_varint_u64_le(mut e.buf, zigzag_encode_i64(xs[i]))
+                i += 1u64
+            }
+        } else {
+            while i < n {
+                push_varint_u64_be(mut e.buf, zigzag_encode_i64(xs[i]))
+                i += 1u64
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Encoder.write_u64_slice(mut e: Encoder, xs: [u64]) {
+    let n: u64 = xs.len()
+    e.write_u64(n)
+    if n == 0u64 { return }
+    if (e.flags & CFG_FIXINT) != 0u8 {
+        e.buf.reserve(n * 8u64)
+        let i: u64 = 0u64
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            while i < n {
+                e.buf.push_u64_le(xs[i])
+                i += 1u64
+            }
+        } else {
+            while i < n {
+                e.buf.push_u64_be(xs[i])
+                i += 1u64
+            }
+        }
+    } else {
+        e.buf.reserve(n)
+        let i: u64 = 0u64
+        if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+            while i < n {
+                push_varint_u64_le(mut e.buf, xs[i])
+                i += 1u64
+            }
+        } else {
+            while i < n {
+                push_varint_u64_be(mut e.buf, xs[i])
+                i += 1u64
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+pub fn Encoder.write_f64_slice(mut e: Encoder, xs: [f64]) {
+    let n: u64 = xs.len()
+    e.write_u64(n)
+    if n == 0u64 { return }
+    e.buf.reserve(n * 8u64)
+    let i: u64 = 0u64
+    if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        while i < n {
+            e.buf.push_u64_le(xs[i].to_bits())
+            i += 1u64
+        }
+    } else {
+        while i < n {
+            e.buf.push_u64_be(xs[i].to_bits())
+            i += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SliceEncoder — true zero-allocation encoder writing directly into `mut [u8]`
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation cursor for encoding Bincode directly into a caller-supplied `mut [u8]`.
+/// All writes use single bounds checks, unaligned word stores, and SIMD `std.slice.copy_bytes`.
+@derive(Copy, Eq, Show)
+pub struct SliceEncoder {
+    pub pos: u64
+    priv flags: u8
+    priv limit_val: u64
+}
+
+@inline(always)
+pub fn SliceEncoder.new(cfg: Config) -> SliceEncoder {
+    SliceEncoder { pos: 0u64, flags: config_flags(cfg), limit_val: config_limit_val(cfg) }
+}
+
+@inline(always)
+pub fn SliceEncoder.standard() -> SliceEncoder { SliceEncoder.new(Config.standard()) }
+
+@inline(always)
+pub fn SliceEncoder.legacy() -> SliceEncoder { SliceEncoder.new(Config.legacy()) }
+
+@inline(always)
+pub fn SliceEncoder.bytes_written(e: SliceEncoder) -> u64 { e.pos }
+
+@inline(always)
+pub fn SliceEncoder.config(e: SliceEncoder) -> Config { flags_to_config(e.flags, e.limit_val) }
+
+@inline(always)
+pub fn SliceEncoder.write_unit(mut _e: SliceEncoder, mut _dst: [u8]) {}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_bool(mut e: SliceEncoder, mut dst: [u8], v: bool) fails { BincodeError } {
+    let pos: u64 = e.pos
+    if pos >= dst.len() { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+    dst[pos] = if v { 1u8 } else { 0u8 }
+    e.pos = pos + 1u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_u8(mut e: SliceEncoder, mut dst: [u8], v: u8) fails { BincodeError } {
+    let pos: u64 = e.pos
+    if pos >= dst.len() { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+    dst[pos] = v
+    e.pos = pos + 1u64
+}
+
+@inline(always)
+pub fn SliceEncoder.write_i8(mut e: SliceEncoder, mut dst: [u8], v: i8) fails { BincodeError } {
+    e.write_u8(mut dst, v.to_u8())?
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_u16(mut e: SliceEncoder, mut dst: [u8], v: u16) fails { BincodeError } {
+    let be: bool = (e.flags & CFG_BIG_ENDIAN) != 0u8
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        let used: u64 = write_varint_u16_at(mut dst, e.pos, v, be)?
+        e.pos += used
+    } else {
+        let pos: u64 = e.pos
+        let n: u64 = dst.len()
+        if n < 2u64 || pos > n - 2u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 2u64 - rem }
+        }
+        if be {
+            std.bytes.store_u16_be_slice(mut dst, pos, v)
+        } else {
+            std.bytes.store_u16_le_slice(mut dst, pos, v)
+        }
+        e.pos = pos + 2u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_u32(mut e: SliceEncoder, mut dst: [u8], v: u32) fails { BincodeError } {
+    let be: bool = (e.flags & CFG_BIG_ENDIAN) != 0u8
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        let used: u64 = write_varint_u32_at(mut dst, e.pos, v, be)?
+        e.pos += used
+    } else {
+        let pos: u64 = e.pos
+        let n: u64 = dst.len()
+        if n < 4u64 || pos > n - 4u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 4u64 - rem }
+        }
+        if be {
+            std.bytes.store_u32_be_slice(mut dst, pos, v)
+        } else {
+            std.bytes.store_u32_le_slice(mut dst, pos, v)
+        }
+        e.pos = pos + 4u64
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_u64(mut e: SliceEncoder, mut dst: [u8], v: u64) fails { BincodeError } {
+    let be: bool = (e.flags & CFG_BIG_ENDIAN) != 0u8
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        let used: u64 = write_varint_u64_at(mut dst, e.pos, v, be)?
+        e.pos += used
+    } else {
+        let pos: u64 = e.pos
+        let n: u64 = dst.len()
+        if n < 8u64 || pos > n - 8u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 8u64 - rem }
+        }
+        if be {
+            std.bytes.store_u64_be_slice(mut dst, pos, v)
+        } else {
+            std.bytes.store_u64_le_slice(mut dst, pos, v)
+        }
+        e.pos = pos + 8u64
+    }
+}
+
+@inline(always)
+pub fn SliceEncoder.write_usize(mut e: SliceEncoder, mut dst: [u8], v: u64) fails { BincodeError } {
+    e.write_u64(mut dst, v)?
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_u128(mut e: SliceEncoder, mut dst: [u8], v: U128) fails { BincodeError } {
+    let be: bool = (e.flags & CFG_BIG_ENDIAN) != 0u8
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        let used: u64 = write_varint_u128_at(mut dst, e.pos, v, be)?
+        e.pos += used
+    } else {
+        let pos: u64 = e.pos
+        let n: u64 = dst.len()
+        if n < 16u64 || pos > n - 16u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 16u64 - rem }
+        }
+        if be {
+            std.bytes.store_u64_be_slice(mut dst, pos, v.hi)
+            std.bytes.store_u64_be_slice(mut dst, pos + 8u64, v.lo)
+        } else {
+            std.bytes.store_u64_le_slice(mut dst, pos, v.lo)
+            std.bytes.store_u64_le_slice(mut dst, pos + 8u64, v.hi)
+        }
+        e.pos = pos + 16u64
+    }
+}
+
+@inline(always)
+pub fn SliceEncoder.write_i16(mut e: SliceEncoder, mut dst: [u8], v: i16) fails { BincodeError } {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        e.write_u16(mut dst, zigzag_encode_i16(v))?
+    } else {
+        e.write_u16(mut dst, v.to_u16())?
+    }
+}
+
+@inline(always)
+pub fn SliceEncoder.write_i32(mut e: SliceEncoder, mut dst: [u8], v: i32) fails { BincodeError } {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        e.write_u32(mut dst, zigzag_encode_i32(v))?
+    } else {
+        e.write_u32(mut dst, v.to_u32())?
+    }
+}
+
+@inline(always)
+pub fn SliceEncoder.write_i64(mut e: SliceEncoder, mut dst: [u8], v: i64) fails { BincodeError } {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        e.write_u64(mut dst, zigzag_encode_i64(v))?
+    } else {
+        e.write_u64(mut dst, v.to_u64())?
+    }
+}
+
+@inline(always)
+pub fn SliceEncoder.write_isize(mut e: SliceEncoder, mut dst: [u8], v: i64) fails { BincodeError } {
+    e.write_i64(mut dst, v)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_i128(mut e: SliceEncoder, mut dst: [u8], v: I128) fails { BincodeError } {
+    if (e.flags & CFG_FIXINT) == 0u8 {
+        e.write_u128(mut dst, zigzag_encode_i128(v))?
+    } else {
+        e.write_u128(mut dst, v.to_u128_bits())?
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_f32(mut e: SliceEncoder, mut dst: [u8], v: f32) fails { BincodeError } {
+    let pos: u64 = e.pos
+    let n: u64 = dst.len()
+    if n < 4u64 || pos > n - 4u64 {
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        fail BincodeError.UnexpectedEnd { additional: 4u64 - rem }
+    }
+    if (e.flags & CFG_BIG_ENDIAN) != 0u8 {
+        std.bytes.store_u32_be_slice(mut dst, pos, v.to_bits())
+    } else {
+        std.bytes.store_u32_le_slice(mut dst, pos, v.to_bits())
+    }
+    e.pos = pos + 4u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_f64(mut e: SliceEncoder, mut dst: [u8], v: f64) fails { BincodeError } {
+    let pos: u64 = e.pos
+    let n: u64 = dst.len()
+    if n < 8u64 || pos > n - 8u64 {
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        fail BincodeError.UnexpectedEnd { additional: 8u64 - rem }
+    }
+    if (e.flags & CFG_BIG_ENDIAN) != 0u8 {
+        std.bytes.store_u64_be_slice(mut dst, pos, v.to_bits())
+    } else {
+        std.bytes.store_u64_le_slice(mut dst, pos, v.to_bits())
+    }
+    e.pos = pos + 8u64
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_char(mut e: SliceEncoder, mut dst: [u8], codepoint: u32) fails { BincodeError } {
+    let pos: u64 = e.pos
+    let n: u64 = dst.len()
+    if codepoint < 0x80u32 {
+        if pos >= n { fail BincodeError.UnexpectedEnd { additional: 1u64 } }
+        dst[pos] = codepoint.to_u8()
+        e.pos = pos + 1u64
+        return
+    }
+    if codepoint < 0x800u32 {
+        if n < 2u64 || pos > n - 2u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 2u64 - rem }
+        }
+        dst[pos] = ((codepoint >> 6u32) & 0x1Fu32).to_u8() | 0xC0u8
+        dst[pos + 1u64] = (codepoint & 0x3Fu32).to_u8() | 0x80u8
+        e.pos = pos + 2u64
+        return
+    }
+    if codepoint < 0x10000u32 {
+        if codepoint >= 0xD800u32 && codepoint <= 0xDFFFu32 {
+            fail BincodeError.InvalidCharEncoding { at: pos }
+        }
+        if n < 3u64 || pos > n - 3u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 3u64 - rem }
+        }
+        dst[pos] = ((codepoint >> 12u32) & 0x0Fu32).to_u8() | 0xE0u8
+        dst[pos + 1u64] = ((codepoint >> 6u32) & 0x3Fu32).to_u8() | 0x80u8
+        dst[pos + 2u64] = (codepoint & 0x3Fu32).to_u8() | 0x80u8
+        e.pos = pos + 3u64
+        return
+    }
+    if codepoint <= 0x10_FFFFu32 {
+        if n < 4u64 || pos > n - 4u64 {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: 4u64 - rem }
+        }
+        dst[pos] = ((codepoint >> 18u32) & 0x07u32).to_u8() | 0xF0u8
+        dst[pos + 1u64] = ((codepoint >> 12u32) & 0x3Fu32).to_u8() | 0x80u8
+        dst[pos + 2u64] = ((codepoint >> 6u32) & 0x3Fu32).to_u8() | 0x80u8
+        dst[pos + 3u64] = (codepoint & 0x3Fu32).to_u8() | 0x80u8
+        e.pos = pos + 4u64
+        return
+    }
+    fail BincodeError.InvalidCharEncoding { at: pos }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn SliceEncoder.write_raw(mut e: SliceEncoder, mut dst: [u8], src: [u8]) fails { BincodeError } {
+    let m: u64 = src.len()
+    if m == 0u64 { return }
+    let pos: u64 = e.pos
+    let n: u64 = dst.len()
+    if m > n || pos > n - m {
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        fail BincodeError.UnexpectedEnd { additional: m - rem }
+    }
+    let _ = std.slice.copy_bytes(mut dst[pos..pos + m], src)
+    e.pos = pos + m
+}
+
+@inline(always)
+pub fn SliceEncoder.write_bytes(mut e: SliceEncoder, mut dst: [u8], src: [u8]) fails { BincodeError } {
+    e.write_u64(mut dst, src.len())?
+    e.write_raw(mut dst, src)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_str(mut e: SliceEncoder, mut dst: [u8], s: str) fails { BincodeError } {
+    let b: [u8] = s
+    e.write_bytes(mut dst, b)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_option_none(mut e: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+    e.write_u8(mut dst, 0u8)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_option_some(mut e: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+    e.write_u8(mut dst, 1u8)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_result_ok(mut e: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+    e.write_u32(mut dst, 0u32)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_result_err(mut e: SliceEncoder, mut dst: [u8]) fails { BincodeError } {
+    e.write_u32(mut dst, 1u32)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_variant_index(mut e: SliceEncoder, mut dst: [u8], idx: u32) fails { BincodeError } {
+    e.write_u32(mut dst, idx)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_seq_len(mut e: SliceEncoder, mut dst: [u8], len: u64) fails { BincodeError } {
+    e.write_u64(mut dst, len)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_map_len(mut e: SliceEncoder, mut dst: [u8], len: u64) fails { BincodeError } {
+    e.write_u64(mut dst, len)?
+}
+
+@inline(always)
+pub fn SliceEncoder.write_duration(mut e: SliceEncoder, mut dst: [u8], secs: u64, nanos: u32) fails { BincodeError } {
+    e.write_u64(mut dst, secs)?
+    e.write_u32(mut dst, nanos)?
+}
+
+/// Bulk write `xs: [i32]` into `dst` with single upfront bounds check in Fixint mode.
+@inline
+@overflow(wrap)
+pub fn SliceEncoder.write_i32_slice(mut e: SliceEncoder, mut dst: [u8], xs: [i32]) fails { BincodeError } {
+    let count: u64 = xs.len()
+    e.write_u64(mut dst, count)?
+    if count == 0u64 { return }
+    let be: bool = (e.flags & CFG_BIG_ENDIAN) != 0u8
+    if (e.flags & CFG_FIXINT) != 0u8 {
+        let total: u64 = count * 4u64
+        let pos: u64 = e.pos
+        let n: u64 = dst.len()
+        if total > n || pos > n - total {
+            let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+            fail BincodeError.UnexpectedEnd { additional: total - rem }
+        }
+        let i: u64 = 0u64
+        if !be {
+            while i < count {
+                std.bytes.store_u32_le_slice(mut dst, pos + i * 4u64, xs[i].to_u32())
+                i += 1u64
+            }
+        } else {
+            while i < count {
+                std.bytes.store_u32_be_slice(mut dst, pos + i * 4u64, xs[i].to_u32())
+                i += 1u64
+            }
+        }
+        e.pos = pos + total
+    } else {
+        let i: u64 = 0u64
+        while i < count {
+            let used: u64 = write_varint_u32_at(mut dst, e.pos, zigzag_encode_i32(xs[i]), be)?
+            e.pos += used
+            i += 1u64
+        }
+    }
+}
+
+/// Bulk write `xs: [f64]` into `dst` with single upfront bounds check.
+@inline
+@overflow(wrap)
+pub fn SliceEncoder.write_f64_slice(mut e: SliceEncoder, mut dst: [u8], xs: [f64]) fails { BincodeError } {
+    let count: u64 = xs.len()
+    e.write_u64(mut dst, count)?
+    if count == 0u64 { return }
+    let total: u64 = count * 8u64
+    let pos: u64 = e.pos
+    let n: u64 = dst.len()
+    if total > n || pos > n - total {
+        let rem: u64 = if pos >= n { 0u64 } else { n - pos }
+        fail BincodeError.UnexpectedEnd { additional: total - rem }
+    }
+    let i: u64 = 0u64
+    if (e.flags & CFG_BIG_ENDIAN) == 0u8 {
+        while i < count {
+            std.bytes.store_u64_le_slice(mut dst, pos + i * 8u64, xs[i].to_bits())
+            i += 1u64
+        }
+    } else {
+        while i < count {
+            std.bytes.store_u64_be_slice(mut dst, pos + i * 8u64, xs[i].to_bits())
+            i += 1u64
+        }
+    }
+    e.pos = pos + total
+}
+
+// ---------------------------------------------------------------------------
+// SizeWriter — zero-allocation wire-size calculator
+// ---------------------------------------------------------------------------
+
+/// Allocation-free Bincode wire-size counter matching `bincode::enc::write::SizeWriter`.
+@derive(Copy, Eq, Show)
+pub struct SizeWriter {
+    pub bytes_written: u64 = 0u64
+    priv flags: u8 = 0u8
+}
+
+@inline(always)
+pub fn SizeWriter.new(cfg: Config) -> SizeWriter {
+    SizeWriter { bytes_written: 0u64, flags: config_flags(cfg) }
+}
+
+@inline(always) pub fn SizeWriter.standard() -> SizeWriter { SizeWriter.new(Config.standard()) }
+@inline(always) pub fn SizeWriter.legacy() -> SizeWriter { SizeWriter.new(Config.legacy()) }
+@inline(always) pub fn SizeWriter.total(s: SizeWriter) -> u64 { s.bytes_written }
+
+@inline(always) pub fn SizeWriter.add_unit(mut _s: SizeWriter) {}
+@inline(always) pub fn SizeWriter.add_bool(mut s: SizeWriter) { s.bytes_written += 1u64 }
+@inline(always) pub fn SizeWriter.add_u8(mut s: SizeWriter) { s.bytes_written += 1u64 }
+@inline(always) pub fn SizeWriter.add_i8(mut s: SizeWriter) { s.bytes_written += 1u64 }
+
+@inline(always)
+pub fn SizeWriter.add_u16(mut s: SizeWriter, v: u16) {
+    s.bytes_written += if (s.flags & CFG_FIXINT) == 0u8 { varint_len_u16(v) } else { 2u64 }
+}
+
+@inline(always)
+pub fn SizeWriter.add_u32(mut s: SizeWriter, v: u32) {
+    s.bytes_written += if (s.flags & CFG_FIXINT) == 0u8 { varint_len_u32(v) } else { 4u64 }
+}
+
+@inline(always)
+pub fn SizeWriter.add_u64(mut s: SizeWriter, v: u64) {
+    s.bytes_written += if (s.flags & CFG_FIXINT) == 0u8 { varint_len_u64(v) } else { 8u64 }
+}
+
+@inline(always)
+pub fn SizeWriter.add_u128(mut s: SizeWriter, v: U128) {
+    s.bytes_written += if (s.flags & CFG_FIXINT) == 0u8 { varint_len_u128(v) } else { 16u64 }
+}
+
+@inline(always)
+pub fn SizeWriter.add_i16(mut s: SizeWriter, v: i16) {
+    s.bytes_written += if (s.flags & CFG_FIXINT) == 0u8 { varint_len_i16(v) } else { 2u64 }
+}
+
+@inline(always)
+pub fn SizeWriter.add_i32(mut s: SizeWriter, v: i32) {
+    s.bytes_written += if (s.flags & CFG_FIXINT) == 0u8 { varint_len_i32(v) } else { 4u64 }
+}
+
+@inline(always)
+pub fn SizeWriter.add_i64(mut s: SizeWriter, v: i64) {
+    s.bytes_written += if (s.flags & CFG_FIXINT) == 0u8 { varint_len_i64(v) } else { 8u64 }
+}
+
+@inline(always)
+pub fn SizeWriter.add_i128(mut s: SizeWriter, v: I128) {
+    s.bytes_written += if (s.flags & CFG_FIXINT) == 0u8 { varint_len_i128(v) } else { 16u64 }
+}
+
+@inline(always) pub fn SizeWriter.add_f32(mut s: SizeWriter) { s.bytes_written += 4u64 }
+@inline(always) pub fn SizeWriter.add_f64(mut s: SizeWriter) { s.bytes_written += 8u64 }
+
+@inline(always)
+pub fn SizeWriter.add_char(mut s: SizeWriter, codepoint: u32) fails { BincodeError } {
+    if codepoint < 0x80u32 {
+        s.bytes_written += 1u64
+    } else if codepoint < 0x800u32 {
+        s.bytes_written += 2u64
+    } else if codepoint < 0x10000u32 {
+        if codepoint >= 0xD800u32 && codepoint <= 0xDFFFu32 {
+            fail BincodeError.InvalidCharEncoding { at: s.bytes_written }
+        }
+        s.bytes_written += 3u64
+    } else if codepoint <= 0x10_FFFFu32 {
+        s.bytes_written += 4u64
+    } else {
+        fail BincodeError.InvalidCharEncoding { at: s.bytes_written }
+    }
+}
+
+@inline(always) pub fn SizeWriter.add_option_tag(mut s: SizeWriter) { s.bytes_written += 1u64 }
+@inline(always) pub fn SizeWriter.add_variant_index(mut s: SizeWriter, idx: u32) { s.add_u32(idx) }
+@inline(always) pub fn SizeWriter.add_seq_len(mut s: SizeWriter, len: u64) { s.add_u64(len) }
+@inline(always) pub fn SizeWriter.add_raw_len(mut s: SizeWriter, len: u64) { s.bytes_written += len }
+@inline(always) pub fn SizeWriter.add_bytes_len(mut s: SizeWriter, len: u64) {
+    s.add_u64(len)
+    s.bytes_written += len
+}
+@inline(always) pub fn SizeWriter.add_str(mut s: SizeWriter, v: str) { s.add_bytes_len(v.len()) }
