@@ -1,0 +1,29 @@
+# bincode (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Bincode v2 + v1 legacy binary wire codec with Varint/ZigZag, Fixint, big/little-endian, anti-OOM limits, and dynamic schema
+
+- Version: v0.1.0
+- Package name: bincode
+- Install: `blood pkg add github:Blood-Libs/bincode@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/bincode
+- Docs: https://blood-libs.github.io/bincode/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.248 ms vs Rust 0.323 ms (1.30x Rust/Blood)
+- WASM32: Blood 0.529 ms vs Rust 0.556 ms
+- Native ELF: Blood 224.9 KiB vs Rust 329.6 KiB (-32%)
+- Peak RSS: Blood 1648 KiB vs Rust 1872 KiB (-12%)
+
+## Modules (8 source files, 5242 LOC, 53 pub fn)
+- `codec.blood` (634 LOC, 11 pub fn, 3 pub types)
+- `config.blood` (119 LOC, 0 pub fn, 3 pub types)
+- `decoder.blood` (829 LOC, 0 pub fn, 3 pub types)
+- `encoder.blood` (1079 LOC, 0 pub fn, 3 pub types)
+- `error.blood` (84 LOC, 0 pub fn, 2 pub types)
+- `int128.blood` (213 LOC, 0 pub fn, 11 pub types)
+- `value.blood` (547 LOC, 6 pub fn, 6 pub types)
+- `varint.blood` (628 LOC, 36 pub fn, 5 pub types)
