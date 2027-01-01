@@ -1,8 +1,18 @@
 # `bincode` — Pure Blood Bincode v2 (`standard`) & v1 (`legacy`) Binary Codec
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bincode@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/bincode/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/bincode/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/bincode@v0.1.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/bincode/](https://blood-libs.github.io/bincode/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Core, Math & Systems
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.248 ms | 0.323 ms | **Blood 1.30× faster** |
+| WASM32 `Oz` gz | 18.3 KiB | 15.7 KiB | +16% |
+| Native ELF / RSS | 224.9 KiB / 1648 KiB | 329.6 KiB / 1872 KiB | -32% ELF |
+| LLVM Tests | 33/33 passed (1.51s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Independent, clean-room implementation of the **Bincode 2.0** (and Bincode 1.x legacy) compact binary
 serialization format in pure Blood `v0.0.26`.
