@@ -27,3 +27,6 @@
 - `int128.blood` (213 LOC, 0 pub fn, 11 pub types)
 - `value.blood` (547 LOC, 6 pub fn, 6 pub types)
 - `varint.blood` (628 LOC, 36 pub fn, 5 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
